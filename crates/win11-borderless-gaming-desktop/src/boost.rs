@@ -14,7 +14,7 @@ use windows::Win32::{
     },
 };
 
-use crate::{game, gui};
+use crate::{display::Bounds, game, gui, layout};
 
 const SUSPENDED_FILE: &str = "suspended.txt";
 
@@ -54,11 +54,16 @@ unsafe extern "system" {
 }
 
 /// Freezes every other app with a window. Returns how many were frozen.
+/// With `only`, apps that also have a window off that monitor stay awake: a
+/// process cannot be frozen for one display alone.
 ///
 /// ponytail: one snapshot at activation; windows opened later stay awake.
 /// Only the process that owns the window freezes, so a browser's helper
 /// processes keep running. Add a periodic sweep if that matters.
-pub(crate) fn suspend_others(game_exe: Option<&Path>) -> Result<usize, String> {
+pub(crate) fn suspend_others(
+    game_exe: Option<&Path>,
+    only: Option<Bounds>,
+) -> Result<usize, String> {
     resume_all();
     let own = unsafe { GetCurrentProcessId() };
     let windows_dir = std::env::var("SystemRoot")
@@ -66,9 +71,20 @@ pub(crate) fn suspend_others(game_exe: Option<&Path>) -> Result<usize, String> {
         .to_lowercase();
     let mut seen = HashSet::new();
     let mut frozen = Vec::new();
+    let windows = game::top_level_windows();
+    let elsewhere: HashSet<u32> = only
+        .map(|bounds| {
+            windows
+                .iter()
+                .filter(|window| !layout::is_on_monitor(window.hwnd, bounds))
+                .map(|window| window.pid)
+                .collect()
+        })
+        .unwrap_or_default();
 
-    for window in game::top_level_windows() {
+    for window in windows {
         if window.pid == own
+            || elsewhere.contains(&window.pid)
             || !game::is_app_window(window.hwnd)
             || game::window_title(window.hwnd).is_empty()
             || !seen.insert(window.pid)

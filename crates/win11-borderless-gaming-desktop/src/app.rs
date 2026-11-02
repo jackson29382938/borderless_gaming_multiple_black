@@ -9,7 +9,7 @@ use windows::{
         UI::{
             Shell::{
                 ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA, DesktopWallpaper,
-                IDesktopWallpaper, IShellDispatch, SHAppBarMessage, Shell,
+                IDesktopWallpaper, SHAppBarMessage,
             },
             WindowsAndMessaging::{FindWindowExW, FindWindowW, SW_HIDE, SW_SHOW, ShowWindow},
         },
@@ -23,7 +23,6 @@ pub struct ToggleOptions {
     pub taskbar_auto_hide: bool,
     pub desktop_icons: bool,
     pub desktop_background: bool,
-    pub minimize_all_windows: bool,
 }
 
 /// The result of applying the selected actions for one mode transition.
@@ -109,12 +108,6 @@ fn apply_solid_background(enable_black_background: bool) -> Result<()> {
     Ok(())
 }
 
-fn minimize_all_windows() -> Result<()> {
-    let _apartment = ComApartment::initialize()?;
-    let shell: IShellDispatch = unsafe { CoCreateInstance(&Shell, None, CLSCTX_ALL) }?;
-    unsafe { shell.MinimizeAll() }
-}
-
 /// Returns whether Windows' primary taskbar currently has auto-hide enabled.
 pub fn taskbar_auto_hide_enabled() -> bool {
     let mut appbar = APPBARDATA {
@@ -163,12 +156,6 @@ pub fn activate(options: ToggleOptions) -> ActionReport {
         && let Err(error) = apply_solid_background(true)
     {
         errors.push(format!("Desktop background: {error}"));
-    }
-
-    if options.minimize_all_windows
-        && let Err(error) = minimize_all_windows()
-    {
-        errors.push(format!("Minimize windows: {error}"));
     }
 
     ActionReport { errors }

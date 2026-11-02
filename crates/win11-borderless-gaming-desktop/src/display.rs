@@ -434,26 +434,6 @@ pub fn set_mode(
     map_change_result(result).map_err(DisplayError::ApplyFailed)
 }
 
-/// Writes a display's live mode to Windows' saved settings, so it survives a
-/// restart. `set_mode` alone is dynamic and is forgotten at the next sign-in.
-pub fn save_mode(device: Option<&str>) -> Result<(), DisplayError> {
-    let device = wide(device);
-    let mode = current_mode(&device)?;
-    // CDS_NORESET stores the mode without touching the screen again.
-    let result = unsafe {
-        ChangeDisplaySettingsExW(
-            pcwstr(&device),
-            Some(&mode),
-            None,
-            CDS_TYPE(CDS_UPDATEREGISTRY.0 | CDS_NORESET.0),
-            None,
-        )
-    };
-    map_change_result(result)
-        .map(|_| ())
-        .map_err(DisplayError::ApplyFailed)
-}
-
 /// Makes the monitor with this stable `id` the primary display.
 ///
 /// Windows pins the primary display at (0,0), so every monitor is moved by the

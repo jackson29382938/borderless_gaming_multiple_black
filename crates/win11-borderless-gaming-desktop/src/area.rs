@@ -164,11 +164,33 @@ struct Masks {
     thread: thread::JoinHandle<()>,
 }
 
-static MASKS: Mutex<Option<Masks>> = Mutex::new(None);
+impl Masks {
+    fn stop(self) {
+        // SAFETY: posting WM_QUIT to a thread id is always sound; a thread that
+        // already ended makes it fail, which is fine.
+        let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        let _ = self.thread.join();
+    }
+}
 
-/// Covers everything on `monitor` outside `area` and keeps maximized windows in it.
-pub(crate) fn apply(monitor: Bounds, area: Bounds) -> Result<(), String> {
-    release();
+/// One monitor's covers and the work area they replaced.
+struct Held {
+    key: String,
+    masks: Masks,
+    /// Set once the work area was shrunk, so it can be handed back.
+    original: Option<RECT>,
+}
+
+static HELD: Mutex<Vec<Held>> = Mutex::new(Vec::new());
+
+fn held() -> std::sync::MutexGuard<'static, Vec<Held>> {
+    HELD.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Covers everything on `monitor` outside `area` and keeps maximized windows in
+/// it. `key` names the monitor so several can hold an area at once.
+pub(crate) fn apply(key: &str, monitor: Bounds, area: Bounds) -> Result<(), String> {
+    release_key(key);
     let rects = mask_rects(monitor, area);
     if rects.is_empty() {
         return Ok(());
@@ -179,21 +201,53 @@ pub(crate) fn apply(monitor: Bounds, area: Bounds) -> Result<(), String> {
     let thread_id = ready_rx
         .recv()
         .map_err(|_| "The screen-area covers could not start.".to_owned())??;
-    *MASKS.lock().unwrap_or_else(PoisonError::into_inner) = Some(Masks { thread_id, thread });
 
-    hold_work_area(area);
+    let mut held = held();
+    held.push(Held {
+        key: key.to_owned(),
+        masks: Masks { thread_id, thread },
+        original: work_area_near(area),
+    });
+    if held.last().is_some_and(|entry| entry.original.is_some()) {
+        // Written before the change so a crash can still hand the work area back.
+        // ponytail: a failed work-area change only affects maximized windows, so it stays silent.
+        if !write_record(&held) || set_work_area(rect_of(area)).is_err() {
+            if let Some(entry) = held.last_mut() {
+                entry.original = None;
+            }
+            write_record(&held);
+        }
+    }
     Ok(())
 }
 
-/// Removes the covers and gives the work area back. Safe to call at any time,
-/// including at startup after a crash left the work area changed.
+/// Removes one monitor's covers and gives its work area back.
+pub(crate) fn release_key(key: &str) {
+    let entry = {
+        let mut held = held();
+        held.iter()
+            .position(|entry| entry.key == key)
+            .map(|index| held.remove(index))
+    };
+    let Some(entry) = entry else {
+        return;
+    };
+    entry.masks.stop();
+    if let Some(original) = entry.original
+        && set_work_area(original).is_err()
+    {
+        // Keep the record so the next start can try again.
+        return;
+    }
+    write_record(&held());
+}
+
+/// Removes every cover and gives the work areas back. Safe to call at any time,
+/// including at startup after a crash left a work area changed.
 pub(crate) fn release() {
-    let masks = MASKS.lock().unwrap_or_else(PoisonError::into_inner).take();
-    if let Some(masks) = masks {
-        // SAFETY: posting WM_QUIT to a thread id is always sound; a thread that
-        // already ended makes it fail, which is fine.
-        let _ = unsafe { PostThreadMessageW(masks.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
-        let _ = masks.thread.join();
+    let entries: Vec<Held> = held().drain(..).collect();
+    for entry in entries {
+        entry.masks.stop();
     }
 
     let Some(path) = crate::gui::recovery_file(WORK_AREA_FILE) else {
@@ -202,13 +256,16 @@ pub(crate) fn release() {
     let Ok(text) = fs::read_to_string(&path) else {
         return;
     };
-    if let Some(rect) = parse_rect(&text)
-        && set_work_area(rect).is_err()
-    {
-        // Keep the record so the next start can try again.
-        return;
+    // Every record is tried; one that fails stays on disk for the next start.
+    let failed: Vec<RECT> = parse_records(&text)
+        .into_iter()
+        .filter(|&rect| set_work_area(rect).is_err())
+        .collect();
+    if failed.is_empty() {
+        let _ = fs::remove_file(path);
+    } else {
+        let _ = fs::write(path, record_of(&failed));
     }
-    let _ = fs::remove_file(path);
 }
 
 unsafe extern "system" fn cover_proc(
@@ -284,14 +341,11 @@ fn run_masks(rects: &[Bounds], ready: &mpsc::Sender<Result<u32, String>>) {
     }
 }
 
-/// Remembers the monitor's work area on disk, then shrinks it to the area.
-fn hold_work_area(area: Bounds) {
-    let Some(path) = crate::gui::recovery_file(WORK_AREA_FILE) else {
-        return;
-    };
+/// The work area of the monitor that holds `area`.
+fn work_area_near(area: Bounds) -> Option<RECT> {
     let target = rect_of(area);
     // SAFETY: the pointers refer to locals that outlive the calls.
-    let original = unsafe {
+    unsafe {
         let monitor = MonitorFromRect(&target, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
@@ -300,19 +354,20 @@ fn hold_work_area(area: Bounds) {
         GetMonitorInfoW(monitor, &mut info)
             .as_bool()
             .then_some(info.rcWork)
-    };
-    let Some(original) = original else {
-        return;
-    };
-
-    let record = format!(
-        "{} {} {} {}",
-        original.left, original.top, original.right, original.bottom
-    );
-    // ponytail: a failed work-area change only affects maximized windows, so it stays silent.
-    if fs::write(&path, record).is_ok() && set_work_area(target).is_err() {
-        let _ = fs::remove_file(path);
     }
+}
+
+/// Saves every held original on disk; an empty list removes the record.
+fn write_record(held: &[Held]) -> bool {
+    let Some(path) = crate::gui::recovery_file(WORK_AREA_FILE) else {
+        return false;
+    };
+    let originals: Vec<RECT> = held.iter().filter_map(|entry| entry.original).collect();
+    if originals.is_empty() {
+        let _ = fs::remove_file(path);
+        return true;
+    }
+    fs::write(path, record_of(&originals)).is_ok()
 }
 
 fn set_work_area(mut rect: RECT) -> windows::core::Result<()> {
@@ -336,20 +391,37 @@ fn rect_of(bounds: Bounds) -> RECT {
     }
 }
 
-fn parse_rect(text: &str) -> Option<RECT> {
-    let numbers: Vec<i32> = text
-        .split_whitespace()
-        .filter_map(|number| number.parse().ok())
-        .collect();
-    match numbers[..] {
-        [left, top, right, bottom] => Some(RECT {
-            left,
-            top,
-            right,
-            bottom,
-        }),
-        _ => None,
-    }
+/// One `left top right bottom` line per work area.
+fn record_of(rects: &[RECT]) -> String {
+    rects
+        .iter()
+        .map(|rect| {
+            format!(
+                "{} {} {} {}\n",
+                rect.left, rect.top, rect.right, rect.bottom
+            )
+        })
+        .collect()
+}
+
+fn parse_records(text: &str) -> Vec<RECT> {
+    text.lines()
+        .filter_map(|line| {
+            let numbers: Vec<i32> = line
+                .split_whitespace()
+                .filter_map(|number| number.parse().ok())
+                .collect();
+            match numbers[..] {
+                [left, top, right, bottom] => Some(RECT {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                }),
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -421,9 +493,24 @@ mod tests {
     }
 
     #[test]
-    fn work_area_records_round_trip() {
-        let rect = parse_rect("0 0 1920 1040").unwrap();
-        assert_eq!((rect.right, rect.bottom), (1920, 1040));
-        assert!(parse_rect("garbage").is_none());
+    fn work_area_records_round_trip_one_line_per_monitor() {
+        let rects = [
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1040,
+            },
+            RECT {
+                left: -2560,
+                top: 0,
+                right: 0,
+                bottom: 1400,
+            },
+        ];
+        let parsed = parse_records(&record_of(&rects));
+        assert_eq!(parsed.len(), 2);
+        assert_eq!((parsed[1].left, parsed[1].bottom), (-2560, 1400));
+        assert!(parse_records("garbage\n1 2 3").is_empty());
     }
 }

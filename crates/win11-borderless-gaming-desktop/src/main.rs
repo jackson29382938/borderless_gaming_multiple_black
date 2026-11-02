@@ -8,6 +8,8 @@ mod boost;
 mod display;
 mod game;
 mod gui;
+mod hotkey;
+mod layout;
 mod sound;
 
 use windows::{

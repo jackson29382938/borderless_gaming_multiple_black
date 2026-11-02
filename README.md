@@ -64,7 +64,8 @@ Gaming Mode can:
 - auto-hide the taskbar
 - hide desktop icons
 - replace the wallpaper with solid black
-- minimize open windows
+- minimize open windows, then put each one back exactly as it was (see [Window layout](#window-layout))
+- **Only affect the chosen monitor**: minimizing and freezing leave your other monitors alone
 
 Gaming Mode switches on the moment you press the button; there is no countdown,
 and no game is required. With no game selected it still applies every checked
@@ -76,13 +77,19 @@ window), choose its monitor, resolution, audio output and cleanup options, and
 they are saved with the profile. To use a game that is already running, pick it
 from **Pick from open apps**. Next time, open the app, select the profile and
 press the mode button. If the game is not running it starts; if it is, its
-window is moved onto the chosen monitor. Profiles can be edited only in Desktop
-Mode, and a saved monitor that is unplugged falls back to the primary one. A game
+window is moved onto the chosen monitor; it is never launched a second time.
+Profiles can be edited only in Desktop Mode, and a saved monitor that is
+unplugged falls back to the primary one. A game
 window is placed once; games running as administrator, and launcher stubs that
 hand off to another process, are not repositioned. Gaming Mode ends when the
 game and everything it started has quit, so a stub that runs the real game
 executable is followed; one that hands off to an unrelated launcher is not, and
 you press **Restore desktop mode** yourself.
+
+To leave Gaming Mode while the game is still running, press **Ctrl+Alt+G** from
+anywhere (it works over a fullscreen game), or use the tray icon. The shortcut
+is shown on the button and is only held while Gaming Mode is on; if another app
+already owns it, the button and the tray still work.
 
 The primary-display switch only happens when the chosen monitor is not already
 primary. It is checked with Windows before it is applied, keeps the monitors'
@@ -95,7 +102,7 @@ Every action is optional. Launch the app first at your everyday resolution; that
 becomes Desktop Mode. The selected Gaming resolution is remembered even when
 **Change resolution** is unchecked, and choosing it does not apply it immediately.
 Press **Restore desktop mode** to bring back the captured resolution and
-reversible desktop settings. Windows minimized during activation stay minimized.
+reversible desktop settings, and your windows.
 
 To change a monitor's resolution without any of this, use [Screen resolution](#screen-resolution).
 
@@ -124,21 +131,38 @@ default) when you use an area.
 
 ### Screen resolution
 
-The **Screen resolution** section (collapsed, in Desktop Mode only) changes one
-monitor's resolution and refresh rate on its own: no game, no black covers, and
-no other monitor is touched. It acts on the monitor chosen in the profile card.
+The **Screen resolution** section (collapsed, in Desktop Mode only) changes
+monitors on their own: no game and no other monitor is touched. It has its own
+display picker, separate from the profile's.
 
-- Pick a resolution and, if you like, a refresh rate, or press **Native** for the
+- Pick a display, then a resolution and refresh rate, or press **Native** for the
   monitor's own resolution, then press **Apply**
+- Or choose a **Position** (see [Screen area](#screen-area)) and type or drag an
+  exact custom size and place
 - A 15 second **Keep** / **Revert** prompt follows, so a mode your screen cannot
   show never strands you; if you do nothing, it reverts
-- **Keep** saves the mode to Windows; it also reverts if you quit the app or start
-  Gaming Mode first
+- Change one display, then pick the next from the list; changed ones are marked
+  *(changed)*
+- **Reset changed displays to native** puts them all back at once, and
+  **Reset displays to native on quit** (on by default) does the same when the
+  app closes or Gaming Mode starts. Turn it off and a kept mode stays until you
+  reset it.
+
+### Window layout
+
+**Minimize open windows** remembers every window before it minimizes anything:
+where it was, how big, whether it was maximized, and the order they were
+stacked. Desktop Mode puts each one back that way, and a window that was already
+minimized stays minimized. Windows you opened during the game stay where they
+are, and the layout is kept in memory only, so it is lost if the app restarts
+while a mode is on. The app's own window is left alone.
 
 ### Freeze other open apps
 
 Pauses every other app that has a window, keeps its memory, and resumes it in
-Desktop Mode. Windows itself, launchers (Steam, Epic, EA, Ubisoft, Battle.net,
+Desktop Mode. With **Only affect the chosen monitor**, an app is frozen only
+when every one of its windows is on that monitor; an app with a window elsewhere
+keeps running, since a process cannot be frozen for one display alone. Windows itself, launchers (Steam, Epic, EA, Ubisoft, Battle.net,
 GOG), voice chat, capture and overlay tools, and your game are never frozen. A
 list of what was frozen is kept on disk, so a crash cannot leave anything stuck;
 the next start resumes it. It freezes the apps open when Gaming Mode starts and

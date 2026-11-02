@@ -13,6 +13,10 @@ use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT},
         Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+        System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
+        },
         System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
             JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_LIMIT_INFORMATION,
@@ -169,6 +173,20 @@ pub fn start(exe: &Path, area: Option<Bounds>) -> Result<Started, String> {
             pid: window.pid,
             adopted: true,
             undo,
+            job: None,
+        });
+    }
+    // Running with no visible window (still loading, in the tray, on another
+    // desktop): follow it rather than start a second copy, and place its window
+    // once one shows up.
+    if let Some(pid) = running_root(exe) {
+        if let Some(area) = area {
+            thread::spawn(move || place_window(pid, area));
+        }
+        return Ok(Started {
+            pid,
+            adopted: true,
+            undo: None,
             job: None,
         });
     }
@@ -352,6 +370,41 @@ fn running_instance(exe: &Path) -> Option<Window> {
         .max_by_key(|window| window.area)
 }
 
+/// A running copy of `exe`, window or not: the one whose parent is not itself a
+/// copy, so a game with helper processes is followed from its root. A copy whose
+/// path cannot be read still counts by file name, since a duplicate launch is worse.
+fn running_root(exe: &Path) -> Option<u32> {
+    let name = exe.file_name()?.to_string_lossy().to_lowercase();
+    let own = unsafe { GetCurrentProcessId() };
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut copies = Vec::new();
+    let mut more = unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok();
+    while more {
+        let len = entry
+            .szExeFile
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(entry.szExeFile.len());
+        if entry.th32ProcessID != own
+            && String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase() == name
+            && process_path(entry.th32ProcessID).is_none_or(|path| same_path(&path, exe))
+        {
+            copies.push((entry.th32ProcessID, entry.th32ParentProcessID));
+        }
+        more = unsafe { Process32NextW(snapshot, &mut entry) }.is_ok();
+    }
+    let _ = unsafe { CloseHandle(snapshot) };
+    copies
+        .iter()
+        .find(|(_, parent)| copies.iter().all(|(pid, _)| pid != parent))
+        .or(copies.first())
+        .map(|&(pid, _)| pid)
+}
+
 // ponytail: matches by the launched PID only, so launcher stubs that hand off to another
 // process are not followed, placement happens once, and elevated games cannot be moved
 // (UIPI). Add a process-tree or exe-name match if a game needs it.
@@ -435,6 +488,25 @@ mod tests {
 
         let sloppy = exe.to_string_lossy().replace('\\', "/").to_uppercase();
         assert!(same_path(&found, Path::new(&sloppy)));
+    }
+
+    #[test]
+    fn a_running_game_without_a_window_is_adopted_not_launched_again() {
+        // ping has no window, like a game that is still loading or sits in the tray.
+        let mut running = Command::new("ping")
+            .args(["-n", "20", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let exe = process_path(running.id()).unwrap();
+
+        let started = start(&exe, None);
+        let _ = running.kill();
+        let _ = running.wait();
+
+        let started = started.unwrap();
+        assert!(started.adopted);
+        assert!(started.job.is_none());
     }
 
     #[test]
