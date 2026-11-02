@@ -55,6 +55,7 @@ opened it.
 Gaming Mode can:
 
 - switch the monitor you pick (any connected display, primary by default) to your chosen resolution when **Change resolution** is checked
+- make that monitor the Windows primary display (so overlays such as NVIDIA's show on the game's screen), then put the original primary back in Desktop Mode
 - launch a saved game and make its window borderless on that monitor
 - switch Windows to a chosen audio output device, then restore the previous output in Desktop Mode
 - auto-hide the taskbar
@@ -67,7 +68,12 @@ window), choose its monitor, resolution, audio output and cleanup options, and
 they are saved with the profile. Next time, open the app, select the profile and
 press the mode button. The game starts once Gaming Mode is on. Profiles can be
 edited only in Desktop Mode, and a saved monitor that is unplugged falls back to
-the primary one. The window is moved once, a few seconds after launch, and games
+the primary one. The primary-display switch only happens when the chosen monitor
+is not already primary, keeps the monitors' physical layout, and the original
+primary is remembered on disk so Desktop Mode restores it even after a crash.
+Windows saves the new primary in its display settings, so if the app is ever
+force-closed in Gaming Mode, open it again and press **Restore desktop mode**.
+The window is moved once, a few seconds after launch, and games
 running as administrator or launcher stubs that hand off to another process are
 not repositioned.
 

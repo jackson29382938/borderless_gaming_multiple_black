@@ -11,16 +11,16 @@ use windows::{
             DISPLAYCONFIG_TARGET_PREFERRED_MODE, DisplayConfigGetDeviceInfo,
             GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
         },
-        Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND},
+        Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND, POINTL},
         Graphics::Gdi::{
-            CDS_TEST, CDS_TYPE, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE,
-            DISP_CHANGE_BADDUALVIEW, DISP_CHANGE_BADFLAGS, DISP_CHANGE_BADMODE,
-            DISP_CHANGE_BADPARAM, DISP_CHANGE_FAILED, DISP_CHANGE_NOTUPDATED, DISP_CHANGE_RESTART,
-            DISP_CHANGE_SUCCESSFUL, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP,
-            DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW, DM_PELSHEIGHT, DM_PELSWIDTH,
-            ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE, EnumDisplayDevicesW,
-            EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFOEXW,
-            MonitorFromWindow,
+            CDS_NORESET, CDS_SET_PRIMARY, CDS_TEST, CDS_TYPE, CDS_UPDATEREGISTRY,
+            ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE, DISP_CHANGE_BADDUALVIEW,
+            DISP_CHANGE_BADFLAGS, DISP_CHANGE_BADMODE, DISP_CHANGE_BADPARAM, DISP_CHANGE_FAILED,
+            DISP_CHANGE_NOTUPDATED, DISP_CHANGE_RESTART, DISP_CHANGE_SUCCESSFUL,
+            DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW,
+            DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS,
+            ENUM_DISPLAY_SETTINGS_MODE, EnumDisplayDevicesW, EnumDisplaySettingsW, GetMonitorInfoW,
+            MONITOR_DEFAULTTOPRIMARY, MONITORINFOEXW, MonitorFromWindow,
         },
     },
     core::PCWSTR,
@@ -97,6 +97,7 @@ pub enum DisplayError {
     DisplayConfigurationFailed(u32),
     ValidationFailed(ChangeError),
     ApplyFailed(ChangeError),
+    PrimaryChangeFailed(ChangeError),
 }
 
 impl fmt::Display for DisplayError {
@@ -127,6 +128,12 @@ impl fmt::Display for DisplayError {
                     "Windows could not apply the requested resolution: {error}"
                 )
             }
+            Self::PrimaryChangeFailed(error) => {
+                write!(
+                    formatter,
+                    "Windows could not change the primary display: {error}"
+                )
+            }
         }
     }
 }
@@ -134,7 +141,9 @@ impl fmt::Display for DisplayError {
 impl std::error::Error for DisplayError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::ValidationFailed(error) | Self::ApplyFailed(error) => Some(error),
+            Self::ValidationFailed(error)
+            | Self::ApplyFailed(error)
+            | Self::PrimaryChangeFailed(error) => Some(error),
             Self::NoResolutions
             | Self::CurrentResolutionUnavailable
             | Self::NativeResolutionUnavailable
@@ -346,6 +355,52 @@ pub fn set_resolution(
     map_change_result(result).map_err(DisplayError::ApplyFailed)
 }
 
+/// Makes the monitor with this stable `id` the primary display.
+///
+/// Windows pins the primary display at (0,0), so every monitor is moved by the
+/// same offset and the physical layout stays intact. A monitor that is gone or
+/// already primary is a no-op.
+// ponytail: no rollback if a middle step fails; the queued registry updates stay
+// until the next successful change. Revisit if drivers reject this in practice.
+pub fn set_primary(id: &str) -> Result<(), DisplayError> {
+    let monitors = monitors();
+    let Some(target) = monitors
+        .iter()
+        .find(|monitor| monitor.id == id && !monitor.primary)
+    else {
+        return Ok(());
+    };
+
+    for monitor in &monitors {
+        let device = wide(Some(&monitor.device));
+        let mut mode = current_mode(&device)?;
+        mode.dmFields |= DM_POSITION;
+        mode.Anonymous1.Anonymous2.dmPosition = shifted(monitor.bounds, target.bounds);
+
+        // NORESET queues each change; the final call below applies them together.
+        let mut flags = CDS_UPDATEREGISTRY | CDS_NORESET;
+        if monitor.id == target.id {
+            flags |= CDS_SET_PRIMARY;
+        }
+        let result =
+            unsafe { ChangeDisplaySettingsExW(pcwstr(&device), Some(&mode), None, flags, None) };
+        map_change_result(result).map_err(DisplayError::PrimaryChangeFailed)?;
+    }
+
+    let result = unsafe { ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None) };
+    map_change_result(result)
+        .map(drop)
+        .map_err(DisplayError::PrimaryChangeFailed)
+}
+
+/// Where `bounds` lands once `origin` becomes the desktop's (0,0).
+fn shifted(bounds: Bounds, origin: Bounds) -> POINTL {
+    POINTL {
+        x: bounds.x - origin.x,
+        y: bounds.y - origin.y,
+    }
+}
+
 fn initialized_mode() -> DEVMODEW {
     DEVMODEW {
         dmSize: size_of::<DEVMODEW>() as u16,
@@ -533,6 +588,29 @@ mod tests {
             "Display 1 · 2560 × 1440 · Primary"
         );
         assert_eq!(from_wide(&wide(Some("abc"))), "abc");
+    }
+
+    #[test]
+    fn a_new_primary_moves_every_monitor_by_the_same_offset() {
+        let small = Bounds {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let big = Bounds {
+            x: 1920,
+            y: -200,
+            width: 3440,
+            height: 1440,
+        };
+
+        let to_big = shifted(big, big);
+        assert_eq!((to_big.x, to_big.y), (0, 0));
+        let to_small = shifted(small, big);
+        assert_eq!((to_small.x, to_small.y), (-1920, 200));
+        let back = shifted(big, small);
+        assert_eq!((back.x, back.y), (1920, -200));
     }
 
     #[test]

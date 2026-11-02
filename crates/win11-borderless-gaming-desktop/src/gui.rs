@@ -63,7 +63,7 @@ const WINDOW_WIDTH: f32 = 520.0;
 const MAIN_BOTTOM_INSET: i8 = 12;
 // Measured from the full rendered app so the application-behavior card keeps
 // a compact bottom inset in the fixed window.
-const WINDOW_HEIGHT: f32 = 957.0;
+const WINDOW_HEIGHT: f32 = 993.0;
 const TRANSPARENCY_CONTROL_HEIGHT: f32 = 66.0;
 const TRAY_OPEN_MENU_POSITION: u32 = 0;
 const WINDOW_SIZE: [f32; 2] = [WINDOW_WIDTH, WINDOW_HEIGHT];
@@ -149,6 +149,8 @@ struct FeatureChoices {
     desktop_icons: bool,
     desktop_background: bool,
     minimize_all_windows: bool,
+    // Only acts when the chosen monitor is not already the primary one.
+    make_monitor_primary: bool,
 }
 
 #[allow(clippy::derivable_impls)]
@@ -161,6 +163,7 @@ impl Default for FeatureChoices {
             desktop_icons: true,
             desktop_background: true,
             minimize_all_windows: true,
+            make_monitor_primary: true,
         }
     }
 }
@@ -248,6 +251,8 @@ struct Settings {
     gaming_resolution: Option<Resolution>,
     gaming_output_device_id: Option<String>,
     output_before_activation: Option<OutputSnapshot>,
+    // Stable id of the primary monitor Gaming Mode replaced; restored on exit.
+    primary_before_activation: Option<String>,
     pending_resolution: Option<PendingResolution>,
     #[serde(default, skip_serializing, rename = "pending_resolution_target")]
     legacy_pending_resolution_target: Option<Resolution>,
@@ -279,6 +284,7 @@ impl Default for Settings {
             gaming_resolution: None,
             gaming_output_device_id: None,
             output_before_activation: None,
+            primary_before_activation: None,
             pending_resolution: None,
             legacy_pending_resolution_target: None,
             sounds_enabled: true,
@@ -298,6 +304,7 @@ struct DurableModeState {
     active_mode_features: Option<FeatureChoices>,
     taskbar_auto_hide_before_activation: Option<bool>,
     output_before_activation: Option<OutputSnapshot>,
+    primary_before_activation: Option<String>,
     pending_resolution: Option<PendingResolution>,
     #[serde(default, skip_serializing, rename = "pending_resolution_target")]
     legacy_pending_resolution_target: Option<Resolution>,
@@ -311,6 +318,7 @@ impl Default for DurableModeState {
             active_mode_features: None,
             taskbar_auto_hide_before_activation: None,
             output_before_activation: None,
+            primary_before_activation: None,
             pending_resolution: None,
             legacy_pending_resolution_target: None,
         }
@@ -325,6 +333,7 @@ impl DurableModeState {
             active_mode_features: settings.active_mode_features.clone(),
             taskbar_auto_hide_before_activation: settings.taskbar_auto_hide_before_activation,
             output_before_activation: settings.output_before_activation.clone(),
+            primary_before_activation: settings.primary_before_activation.clone(),
             pending_resolution: settings.pending_resolution,
             legacy_pending_resolution_target: None,
         }
@@ -335,6 +344,7 @@ impl DurableModeState {
         settings.active_mode_features = self.active_mode_features.clone();
         settings.taskbar_auto_hide_before_activation = self.taskbar_auto_hide_before_activation;
         settings.output_before_activation = self.output_before_activation.clone();
+        settings.primary_before_activation = self.primary_before_activation.clone();
         settings.pending_resolution = self.pending_resolution;
         settings.legacy_pending_resolution_target = None;
     }
@@ -943,6 +953,7 @@ impl GuiApp {
             self.activation_changes_resolution = true;
             let previous_pending_resolution = self.settings.pending_resolution;
             let previous_output_snapshot = self.settings.output_before_activation.clone();
+            let previous_primary = self.settings.primary_before_activation.clone();
             if choices.change_resolution {
                 // The restore point is whatever the chosen monitor runs right now.
                 let device = self.target_monitor().map(|monitor| monitor.device);
@@ -974,6 +985,12 @@ impl GuiApp {
             } else {
                 self.settings.output_before_activation = None;
             }
+            // Remembered before Windows changes so a crash can still hand the
+            // primary display back.
+            self.settings.primary_before_activation = choices
+                .make_monitor_primary
+                .then(|| self.primary_to_replace())
+                .flatten();
             self.settings.gaming_mode_active = true;
             self.settings.active_mode_features = Some(choices.clone());
             self.settings.taskbar_auto_hide_before_activation = choices
@@ -993,6 +1010,7 @@ impl GuiApp {
                 self.settings.taskbar_auto_hide_before_activation = None;
                 self.settings.pending_resolution = previous_pending_resolution;
                 self.settings.output_before_activation = previous_output_snapshot;
+                self.settings.primary_before_activation = previous_primary;
                 self.errors.push(format!(
                     "Gaming Mode was not activated because its recovery state could not be saved: {error}"
                 ));
@@ -1012,6 +1030,24 @@ impl GuiApp {
         };
 
         let mut errors = report.errors;
+        if choices.make_monitor_primary {
+            let result = match (&self.settings.primary_before_activation, was_enabled) {
+                // Restoring: hand the desktop back to the original primary.
+                (Some(original), true) => display::set_primary(original),
+                // Activating: `primary_before_activation` is only set when the
+                // chosen monitor is not already primary.
+                (Some(_), false) => self
+                    .target_monitor()
+                    .map_or(Ok(()), |monitor| display::set_primary(&monitor.id)),
+                (None, _) => Ok(()),
+            };
+            if let Err(error) = result {
+                errors.push(format!("Primary display: {error}"));
+                if !was_enabled {
+                    self.settings.primary_before_activation = None;
+                }
+            }
+        }
         let audio_result = if choices.change_output_device {
             if was_enabled {
                 self.settings
@@ -1052,6 +1088,7 @@ impl GuiApp {
                 let original_taskbar_auto_hide = self.settings.taskbar_auto_hide_before_activation;
                 let previous_pending_resolution = self.settings.pending_resolution;
                 let original_output_snapshot = self.settings.output_before_activation.clone();
+                let original_primary = self.settings.primary_before_activation.take();
                 self.settings.gaming_mode_active = false;
                 self.settings.active_mode_features = None;
                 self.settings.taskbar_auto_hide_before_activation = None;
@@ -1070,6 +1107,7 @@ impl GuiApp {
                     self.settings.taskbar_auto_hide_before_activation = original_taskbar_auto_hide;
                     self.settings.pending_resolution = previous_pending_resolution;
                     self.settings.output_before_activation = original_output_snapshot;
+                    self.settings.primary_before_activation = original_primary;
                     self.restore_actions_failed = true;
                     errors.push(format!(
                         "Windows was restored, but Desktop Mode could not be saved. Retry the restore: {error}"
@@ -1248,6 +1286,15 @@ impl GuiApp {
             self.settings.gaming_monitor_id.as_deref(),
         )
         .cloned()
+    }
+
+    /// The current primary monitor's id, when the chosen monitor is another one.
+    fn primary_to_replace(&self) -> Option<String> {
+        self.target_monitor().filter(|monitor| !monitor.primary)?;
+        display::monitors()
+            .into_iter()
+            .find(|monitor| monitor.primary)
+            .map(|monitor| monitor.id)
     }
 
     fn selected_profile_mut(&mut self) -> Option<&mut GameProfile> {
@@ -1613,6 +1660,11 @@ impl GuiApp {
                     ui,
                     &mut self.settings.features.minimize_all_windows,
                     "Minimize open windows",
+                );
+                accent_checkbox(
+                    ui,
+                    &mut self.settings.features.make_monitor_primary,
+                    "Make the chosen monitor primary",
                 );
             });
 
@@ -3677,7 +3729,7 @@ mod tests {
 
     #[test]
     fn fixed_window_height_preserves_the_measured_outer_inset() {
-        assert_eq!(WINDOW_SIZE, [520.0, 957.0]);
+        assert_eq!(WINDOW_SIZE, [520.0, 993.0]);
     }
 
     #[test]
@@ -3708,7 +3760,7 @@ mod tests {
                             )
                             .show(ui, |ui| {
                                 // The application-behavior card begins here in the normal layout.
-                                ui.allocate_exact_size(Vec2::new(1.0, 660.0), egui::Sense::hover());
+                                ui.allocate_exact_size(Vec2::new(1.0, 696.0), egui::Sense::hover());
                                 card(ui, |ui| {
                                     ui.label(
                                         RichText::new("Application behavior").size(15.0).strong(),
