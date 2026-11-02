@@ -8,7 +8,7 @@ use std::{
         Arc,
         mpsc::{self, Receiver},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use eframe::egui::{
@@ -53,13 +53,16 @@ const EFRAME_MEMORY_STORAGE_KEY: &str = "egui";
 const MODE_BUTTON_CLICK_ANIMATION_SECONDS: f64 = 0.16;
 const TRAY_BLINK_HALF_PERIOD_SECONDS: f64 = 0.5;
 const FIXED_SIZE_SETTLE_PASSES: u8 = 20;
+// How long a standalone resolution change waits for Keep before undoing itself.
+const RESOLUTION_TRIAL: Duration = Duration::from_secs(15);
 const WINDOW_WIDTH: f32 = 520.0;
 const MAIN_BOTTOM_INSET: i8 = 12;
-// Measured from the rendered default layout (823 of content, Application
-// behavior collapsed) plus the 32 top margin, `MAIN_BOTTOM_INSET` and a pixel
-// for the last card's border. Taller layouts, like the custom screen-area
-// editor, scroll.
-const WINDOW_HEIGHT: f32 = 868.0;
+// The rendered default layout (823 of content before the collapsed Screen
+// resolution card, which adds its 65 plus two 8 gaps and a 9 space, 913 in
+// all, with Application behavior collapsed) plus the 32 top margin,
+// `MAIN_BOTTOM_INSET` and a pixel for the last card's border. Taller layouts,
+// like the custom screen-area editor, scroll.
+const WINDOW_HEIGHT: f32 = 958.0;
 const TRANSPARENCY_CONTROL_HEIGHT: f32 = 66.0;
 const TRAY_OPEN_MENU_POSITION: u32 = 0;
 const WINDOW_SIZE: [f32; 2] = [WINDOW_WIDTH, WINDOW_HEIGHT];
@@ -583,6 +586,47 @@ struct DisplayPicker {
     native: Option<Resolution>,
 }
 
+/// The "Screen resolution" card: changes only the chosen monitor, in Desktop
+/// Mode, without a game, black covers or any other monitor involved.
+#[derive(Default)]
+struct ResolutionTool {
+    current: Option<display::Mode>,
+    resolution: Option<Resolution>,
+    /// `None` lets Windows choose the refresh rate.
+    refresh: Option<u32>,
+    refresh_rates: Vec<u32>,
+    trial: Option<ResolutionTrial>,
+}
+
+/// A change waiting for Keep; Revert (or the timeout) goes back to `previous`.
+struct ResolutionTrial {
+    device: String,
+    previous: display::Mode,
+    expires: Instant,
+}
+
+impl ResolutionTool {
+    fn select(&mut self, device: Option<&str>, resolution: Resolution) {
+        self.resolution = Some(resolution);
+        self.refresh_rates = display::refresh_rates(device, resolution);
+        // Keep the live rate when the new resolution offers it, else let Windows pick.
+        self.refresh = self
+            .current
+            .map(|mode| mode.refresh)
+            .filter(|refresh| self.refresh_rates.contains(refresh));
+    }
+
+    fn differs_from_current(&self) -> bool {
+        let (Some(resolution), Some(current)) = (self.resolution, self.current) else {
+            return false;
+        };
+        resolution != current.resolution
+            || self
+                .refresh
+                .is_some_and(|refresh| refresh != current.refresh)
+    }
+}
+
 #[derive(Default)]
 struct AudioPicker {
     devices: Vec<OutputDevice>,
@@ -745,6 +789,7 @@ struct GuiApp {
     watched_pid: Option<u32>,
     game_undo: Option<game::Undo>,
     running_apps: Vec<game::RunningApp>,
+    resolution_tool: ResolutionTool,
 }
 
 impl GuiApp {
@@ -855,7 +900,7 @@ impl GuiApp {
 
         let (game_exit_sender, game_exits) = mpsc::channel();
 
-        Ok(Self {
+        let mut app = Self {
             settings,
             native_window,
             // A tray-hidden startup is repaired when the tray opens it. Leaving
@@ -883,7 +928,10 @@ impl GuiApp {
             watched_pid: None,
             game_undo: None,
             running_apps: game::running_apps(),
-        })
+            resolution_tool: ResolutionTool::default(),
+        };
+        app.refresh_resolution_tool();
+        Ok(app)
     }
 
     fn reapply_window_transparency_after_show(
@@ -920,6 +968,9 @@ impl GuiApp {
     fn toggle_mode(&mut self, context: &egui::Context, frame: &mut eframe::Frame) {
         self.errors.clear();
         self.pending_resolution = None;
+        // An unconfirmed trial goes back first: Gaming Mode records the live
+        // resolution as the one to restore.
+        self.end_resolution_trial(false);
         let was_enabled = self.settings.gaming_mode_active;
         if was_enabled {
             self.release_game();
@@ -1128,7 +1179,9 @@ impl GuiApp {
             self.sound_player.play(cue);
         }
 
-        self.errors = errors;
+        // Keeps a failed trial revert reported above.
+        self.errors.extend(errors);
+        self.refresh_resolution_tool();
         if let Err(error) = self.persist_mode_state(frame) {
             push_unique_error(
                 &mut self.errors,
@@ -1326,6 +1379,8 @@ impl GuiApp {
     /// Re-reads the chosen monitor's modes after the monitor or profile changed.
     fn reload_display(&mut self, frame: &mut eframe::Frame) {
         self.errors.clear();
+        // The trial belongs to the monitor that was chosen, not the new one.
+        self.end_resolution_trial(false);
         if cancel_pending_gaming_resolution(&mut self.settings.pending_resolution) {
             self.pending_resolution = None;
         }
@@ -1333,6 +1388,7 @@ impl GuiApp {
             self.errors
                 .push(format!("Display modes are unavailable: {error}"));
         }
+        self.refresh_resolution_tool();
         if let Err(error) = self.persist_mode_state(frame) {
             self.errors
                 .push(format!("Could not save the Gaming settings: {error}"));
@@ -1421,24 +1477,75 @@ impl GuiApp {
         if current == target {
             return Ok(());
         }
+        change_mode(device, target, None)
+    }
 
-        match display::set_resolution(device, target) {
-            Ok(ChangeOutcome::Applied) => {
-                let applied = display::resolution(device)
-                    .map_err(|error| format!("Could not verify {target}: {error}"))?;
-                if applied == target {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "Windows kept the display at {applied} instead of {target}."
-                    ))
-                }
-            }
-            Ok(ChangeOutcome::RestartRequired) => Err(format!(
-                "Windows accepted {target}, but a restart is required before it can be used."
-            )),
-            Err(error) => Err(format!("Could not apply {target}: {error}")),
+    /// Re-reads the chosen monitor's live mode for the Screen resolution card.
+    fn refresh_resolution_tool(&mut self) {
+        // A change moves the monitor's bounds, which the screen area preview uses.
+        self.display.monitors = display::monitors();
+        let device = self.target_monitor().map(|monitor| monitor.device);
+        let tool = &mut self.resolution_tool;
+        tool.current = display::current(device.as_deref()).ok();
+        match tool.current {
+            Some(current) => tool.select(device.as_deref(), current.resolution),
+            None => *tool = ResolutionTool::default(),
         }
+    }
+
+    /// Applies the card's choice to the chosen monitor only, then waits for Keep.
+    fn apply_resolution_tool(&mut self, context: &egui::Context) {
+        let Some(device) = self.target_monitor().map(|monitor| monitor.device) else {
+            return;
+        };
+        let Some(resolution) = self.resolution_tool.resolution else {
+            return;
+        };
+        self.errors.clear();
+        // Read live, so a change made elsewhere in Windows is what Revert returns to.
+        let previous = match display::current(Some(&device)) {
+            Ok(previous) => previous,
+            Err(error) => {
+                self.errors
+                    .push(format!("Could not read the current resolution: {error}"));
+                return;
+            }
+        };
+        match change_mode(Some(&device), resolution, self.resolution_tool.refresh) {
+            Ok(()) => {
+                self.resolution_tool.trial = Some(ResolutionTrial {
+                    device,
+                    previous,
+                    expires: Instant::now() + RESOLUTION_TRIAL,
+                });
+            }
+            Err(error) => self.errors.push(error),
+        }
+        self.refresh_resolution_tool();
+        // A resolution change can move or resize the window like a mode switch does.
+        self.begin_fixed_size_settle(context);
+    }
+
+    /// Keep saves the trial mode to Windows; anything else goes back to the previous one.
+    fn end_resolution_trial(&mut self, keep: bool) {
+        let Some(trial) = self.resolution_tool.trial.take() else {
+            return;
+        };
+        let device = Some(trial.device.as_str());
+        let result = if keep {
+            display::save_mode(device)
+                .map_err(|error| format!("Could not save the resolution: {error}"))
+        } else {
+            change_mode(
+                device,
+                trial.previous.resolution,
+                Some(trial.previous.refresh),
+            )
+        };
+        if let Err(error) = result {
+            push_unique_error(&mut self.errors, error);
+        }
+        self.refresh_resolution_tool();
     }
 
     fn show_mode_button(&mut self, ui: &mut egui::Ui, state: ModeVisualState) {
@@ -1684,6 +1791,7 @@ impl GuiApp {
             ui.add_space(3.0);
             gaming_resolution_combo_box(
                 ui,
+                "gaming-resolution-combo",
                 &resolutions,
                 &available_resolutions,
                 native_resolution,
@@ -1746,6 +1854,153 @@ impl GuiApp {
                     "Could not save the updated Gaming audio output: {error}"
                 ));
             }
+        }
+    }
+
+    /// A Desktop Mode way to change the chosen monitor's resolution and refresh
+    /// rate: no game, no black covers, no other monitor.
+    fn show_resolution_tool(&mut self, ui: &mut egui::Ui, gaming_mode: bool) {
+        let resolutions = self.display.available_resolutions.clone();
+        let native = self.display.native;
+        let device = self.target_monitor().map(|monitor| monitor.device);
+        let editable = !gaming_mode && self.mode_transition.is_none();
+        let previous = self.resolution_tool.resolution;
+        let (mut apply, mut keep) = (false, None);
+
+        card(ui, |ui| {
+            egui::CollapsingHeader::new(RichText::new("Screen resolution").size(15.0).strong())
+                .default_open(false)
+                .show(ui, |ui| {
+                    const GAP: f32 = 8.0;
+                    ui.add_space(4.0);
+                    let tool = &mut self.resolution_tool;
+                    let status = match (gaming_mode, tool.current) {
+                        (true, _) => {
+                            "Gaming Mode owns the resolution. Restore Desktop Mode to change it here."
+                                .to_owned()
+                        }
+                        (false, Some(current)) => format!(
+                            "Now {current} on the chosen monitor. No other monitor changes."
+                        ),
+                        (false, None) => "The chosen monitor's resolution is unavailable.".to_owned(),
+                    };
+                    ui.label(RichText::new(status).size(12.5).color(TEXT_MUTED));
+                    ui.add_space(6.0);
+
+                    let trial_remaining = tool.trial.as_ref().map(|trial| {
+                        trial.expires.saturating_duration_since(Instant::now()).as_secs_f32()
+                    });
+                    ui.add_enabled_ui(editable && trial_remaining.is_none(), |ui| {
+                        gaming_resolution_combo_box(
+                            ui,
+                            "screen-resolution-combo",
+                            &resolutions,
+                            &resolutions,
+                            native,
+                            &mut tool.resolution,
+                        );
+                        if !tool.refresh_rates.is_empty() {
+                            ui.add_space(6.0);
+                            ui.scope(|ui| {
+                                style_resolution_combo(ui);
+                                let rates = tool.refresh_rates.clone();
+                                egui::ComboBox::from_id_salt("screen-refresh-combo")
+                                    .width(ui.available_width())
+                                    .selected_text(
+                                        RichText::new(tool.refresh.map_or_else(
+                                            || "Default refresh rate".to_owned(),
+                                            |rate| format!("{rate} Hz"),
+                                        ))
+                                        .size(13.5)
+                                        .color(Color32::WHITE),
+                                    )
+                                    .popup_style(resolution_combo_popup_style())
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut tool.refresh,
+                                            None,
+                                            "Default refresh rate",
+                                        );
+                                        for rate in rates {
+                                            ui.selectable_value(
+                                                &mut tool.refresh,
+                                                Some(rate),
+                                                format!("{rate} Hz"),
+                                            );
+                                        }
+                                    });
+                            });
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    let button = Vec2::new((ui.available_width() - GAP) / 2.0, 36.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = GAP;
+                        if trial_remaining.is_some() {
+                            let revert =
+                                animated_text_button(ui, "Revert", button, AnimatedButtonTone::Secondary, false);
+                            let kept =
+                                animated_text_button(ui, "Keep", button, AnimatedButtonTone::Primary, false);
+                            if kept.clicked() {
+                                keep = Some(true);
+                            } else if revert.clicked() {
+                                keep = Some(false);
+                            }
+                        } else {
+                            ui.add_enabled_ui(
+                                editable && native.is_some() && native != tool.resolution,
+                                |ui| {
+                                    if animated_text_button(
+                                        ui,
+                                        "Native",
+                                        button,
+                                        AnimatedButtonTone::Secondary,
+                                        false,
+                                    )
+                                    .on_hover_text("Select the monitor's native resolution.")
+                                    .clicked()
+                                    {
+                                        tool.resolution = native;
+                                    }
+                                },
+                            );
+                            ui.add_enabled_ui(editable && tool.differs_from_current(), |ui| {
+                                apply = animated_text_button(
+                                    ui,
+                                    "Apply",
+                                    button,
+                                    AnimatedButtonTone::Primary,
+                                    false,
+                                )
+                                .clicked();
+                            });
+                        }
+                    });
+                    if let Some(remaining) = trial_remaining {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Keep this resolution? Reverting in {} s.",
+                                remaining.ceil()
+                            ))
+                            .size(12.5)
+                            .color(TEXT_MUTED),
+                        );
+                    }
+                });
+        });
+
+        if let Some(resolution) = self.resolution_tool.resolution
+            && self.resolution_tool.resolution != previous
+        {
+            self.resolution_tool.select(device.as_deref(), resolution);
+        }
+        if apply {
+            self.apply_resolution_tool(ui.ctx());
+        }
+        if let Some(keep) = keep {
+            self.end_resolution_trial(keep);
         }
     }
 
@@ -2045,6 +2300,20 @@ impl eframe::App for GuiApp {
             }
         }
 
+        // A resolution change nobody confirmed goes back by itself.
+        if let Some(expires) = self
+            .resolution_tool
+            .trial
+            .as_ref()
+            .map(|trial| trial.expires)
+        {
+            if Instant::now() >= expires {
+                self.end_resolution_trial(false);
+                self.begin_fixed_size_settle(context);
+            }
+            context.request_repaint_after(Duration::from_millis(250));
+        }
+
         let mut gaming_mode = self.settings.gaming_mode_active;
 
         if let Some(transition) = self.mode_transition {
@@ -2168,6 +2437,8 @@ impl eframe::App for GuiApp {
                             self.sync_selected_profile();
                         }
                         ui.add_space(9.0);
+                        self.show_resolution_tool(ui, gaming_mode);
+                        ui.add_space(9.0);
                         self.show_application_behavior(ui);
                     });
             });
@@ -2186,7 +2457,9 @@ impl eframe::App for GuiApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Quitting while Gaming Mode is on must not leave apps frozen or the
-        // work area shrunk until the next start.
+        // work area shrunk until the next start, or a resolution nobody
+        // confirmed in place.
+        self.end_resolution_trial(false);
         boost::resume_all();
         area::release();
     }
@@ -2388,6 +2661,7 @@ fn tray_status_icon(state: TrayIconState) -> Result<Icon, Box<dyn Error + Send +
 
 fn gaming_resolution_combo_box(
     ui: &mut egui::Ui,
+    id_salt: &str,
     resolutions: &[Resolution],
     available_resolutions: &[Resolution],
     native: Option<Resolution>,
@@ -2423,7 +2697,7 @@ fn gaming_resolution_combo_box(
 
     ui.scope(|ui| {
         style_resolution_combo(ui);
-        egui::ComboBox::from_id_salt("gaming-resolution-combo")
+        egui::ComboBox::from_id_salt(id_salt)
             .width(ui.available_width())
             .selected_text(
                 RichText::new(selected_text)
@@ -2716,6 +2990,31 @@ fn resolution_picker_label(
         format!("{resolution} (unavailable)")
     } else {
         resolution.to_string()
+    }
+}
+
+/// Sets one monitor to a resolution (and refresh rate, when given) and checks Windows kept it.
+fn change_mode(
+    device: Option<&str>,
+    target: Resolution,
+    refresh: Option<u32>,
+) -> Result<(), String> {
+    match display::set_mode(device, target, refresh) {
+        Ok(ChangeOutcome::Applied) => {
+            let applied = display::resolution(device)
+                .map_err(|error| format!("Could not verify {target}: {error}"))?;
+            if applied == target {
+                Ok(())
+            } else {
+                Err(format!(
+                    "Windows kept the display at {applied} instead of {target}."
+                ))
+            }
+        }
+        Ok(ChangeOutcome::RestartRequired) => Err(format!(
+            "Windows accepted {target}, but a restart is required before it can be used."
+        )),
+        Err(error) => Err(format!("Could not apply {target}: {error}")),
     }
 }
 
@@ -3234,6 +3533,7 @@ mod tests {
             let top = ui.cursor().top();
             gaming_resolution_combo_box(
                 ui,
+                "test-resolution-combo",
                 &resolutions,
                 &resolutions,
                 Some(resolutions[0]),
@@ -3243,6 +3543,32 @@ mod tests {
         });
 
         assert_eq!(control_height, 40.0);
+    }
+
+    #[test]
+    fn resolution_tool_applies_only_a_real_change() {
+        let current = display::Mode {
+            resolution: Resolution::new(2560, 1080),
+            refresh: 144,
+        };
+        let mut tool = ResolutionTool {
+            current: Some(current),
+            resolution: Some(current.resolution),
+            ..ResolutionTool::default()
+        };
+        assert!(!tool.differs_from_current());
+
+        tool.refresh = Some(144);
+        assert!(!tool.differs_from_current());
+        tool.refresh = Some(60);
+        assert!(tool.differs_from_current());
+
+        tool.refresh = None;
+        tool.resolution = Some(Resolution::new(1920, 1080));
+        assert!(tool.differs_from_current());
+
+        tool.current = None;
+        assert!(!tool.differs_from_current());
     }
 
     #[test]
@@ -3785,7 +4111,7 @@ mod tests {
 
     #[test]
     fn fixed_window_height_preserves_the_measured_outer_inset() {
-        assert_eq!(WINDOW_SIZE, [520.0, 868.0]);
+        assert_eq!(WINDOW_SIZE, [520.0, 958.0]);
     }
 
     #[test]
@@ -3852,7 +4178,7 @@ mod tests {
 
         // Where the default layout (measured from the running app) ends. The
         // probe run, with no spacer, shows the item spacing before the card.
-        const DEFAULT_CONTENT_HEIGHT: f32 = 823.0;
+        const DEFAULT_CONTENT_HEIGHT: f32 = 913.0;
         let top_margin = 32.0;
         let (probe, _) = final_card(0.0);
         let gap = probe.top() - top_margin;

@@ -20,7 +20,7 @@ use windows::{
             DISP_CHANGE_BADFLAGS, DISP_CHANGE_BADMODE, DISP_CHANGE_BADPARAM, DISP_CHANGE_FAILED,
             DISP_CHANGE_NOTUPDATED, DISP_CHANGE_RESTART, DISP_CHANGE_SUCCESSFUL,
             DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW,
-            DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS,
+            DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS,
             ENUM_DISPLAY_SETTINGS_MODE, EnumDisplayDevicesW, EnumDisplaySettingsW, GetMonitorInfoW,
             MONITOR_DEFAULTTOPRIMARY, MONITORINFOEXW, MonitorFromWindow,
         },
@@ -48,6 +48,24 @@ impl Resolution {
 impl fmt::Display for Resolution {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{} × {}", self.width, self.height)
+    }
+}
+
+/// A resolution together with its refresh rate in hertz.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Mode {
+    pub resolution: Resolution,
+    pub refresh: u32,
+}
+
+impl fmt::Display for Mode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.resolution)?;
+        // 0 and 1 mean "hardware default" to the driver, not a real rate.
+        if self.refresh > 1 {
+            write!(formatter, " @ {} Hz", self.refresh)?;
+        }
+        Ok(())
     }
 }
 
@@ -296,6 +314,51 @@ pub fn resolution(device: Option<&str>) -> Result<Resolution, DisplayError> {
     Ok(Resolution::new(mode.dmPelsWidth, mode.dmPelsHeight))
 }
 
+/// Returns the live resolution and refresh rate of a display (`None` = primary).
+pub fn current(device: Option<&str>) -> Result<Mode, DisplayError> {
+    let mode = current_mode(&wide(device))?;
+    Ok(Mode {
+        resolution: Resolution::new(mode.dmPelsWidth, mode.dmPelsHeight),
+        refresh: mode.dmDisplayFrequency,
+    })
+}
+
+/// Returns the refresh rates a display offers at `resolution`, highest first.
+pub fn refresh_rates(device: Option<&str>, resolution: Resolution) -> Vec<u32> {
+    let device = wide(device);
+    let mut rates = Vec::new();
+
+    for mode_number in 0.. {
+        let mut mode = initialized_mode();
+        let found = unsafe {
+            EnumDisplaySettingsW(
+                pcwstr(&device),
+                ENUM_DISPLAY_SETTINGS_MODE(mode_number),
+                &mut mode,
+            )
+        }
+        .as_bool();
+        if !found {
+            break;
+        }
+        if (mode.dmPelsWidth, mode.dmPelsHeight) == (resolution.width, resolution.height) {
+            rates.push(mode.dmDisplayFrequency);
+        }
+    }
+
+    unique_refresh_rates(rates)
+}
+
+fn unique_refresh_rates(rates: impl IntoIterator<Item = u32>) -> Vec<u32> {
+    let mut rates = rates
+        .into_iter()
+        .filter(|&rate| rate > 1)
+        .collect::<Vec<_>>();
+    rates.sort_unstable_by_key(|&rate| Reverse(rate));
+    rates.dedup();
+    rates
+}
+
 /// Returns the preferred (native) resolution of a monitor (`None` = primary).
 pub fn native_resolution(device: Option<&str>) -> Result<Resolution, DisplayError> {
     let name = match device {
@@ -340,17 +403,23 @@ pub fn native_resolution(device: Option<&str>) -> Result<Resolution, DisplayErro
 
 /// Tests and then dynamically applies a resolution to a display (`None` = primary).
 ///
-/// Only width and height are requested so Windows can retain or choose compatible
-/// values for refresh rate, color depth, orientation, and the remaining mode fields.
-pub fn set_resolution(
+/// Only width and height are requested, plus `refresh` hertz when it is a real
+/// rate, so Windows can retain or choose compatible values for color depth,
+/// orientation, and the remaining mode fields.
+pub fn set_mode(
     device: Option<&str>,
     resolution: Resolution,
+    refresh: Option<u32>,
 ) -> Result<ChangeOutcome, DisplayError> {
     let device = wide(device);
     let mut mode = current_mode(&device)?;
     mode.dmPelsWidth = resolution.width;
     mode.dmPelsHeight = resolution.height;
     mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+    if let Some(refresh) = refresh.filter(|&refresh| refresh > 1) {
+        mode.dmDisplayFrequency = refresh;
+        mode.dmFields |= DM_DISPLAYFREQUENCY;
+    }
 
     // The first call is non-mutating and asks the driver to validate the mode.
     let validation =
@@ -363,6 +432,26 @@ pub fn set_resolution(
     let result =
         unsafe { ChangeDisplaySettingsExW(pcwstr(&device), Some(&mode), None, CDS_TYPE(0), None) };
     map_change_result(result).map_err(DisplayError::ApplyFailed)
+}
+
+/// Writes a display's live mode to Windows' saved settings, so it survives a
+/// restart. `set_mode` alone is dynamic and is forgotten at the next sign-in.
+pub fn save_mode(device: Option<&str>) -> Result<(), DisplayError> {
+    let device = wide(device);
+    let mode = current_mode(&device)?;
+    // CDS_NORESET stores the mode without touching the screen again.
+    let result = unsafe {
+        ChangeDisplaySettingsExW(
+            pcwstr(&device),
+            Some(&mode),
+            None,
+            CDS_TYPE(CDS_UPDATEREGISTRY.0 | CDS_NORESET.0),
+            None,
+        )
+    };
+    map_change_result(result)
+        .map(|_| ())
+        .map_err(DisplayError::ApplyFailed)
 }
 
 /// Makes the monitor with this stable `id` the primary display.
@@ -660,6 +749,36 @@ mod tests {
     #[test]
     fn resolution_has_a_picker_friendly_label() {
         assert_eq!(Resolution::new(2560, 1440).to_string(), "2560 × 1440");
+    }
+
+    #[test]
+    fn mode_label_shows_a_real_refresh_rate_only() {
+        let resolution = Resolution::new(2560, 1080);
+        assert_eq!(
+            Mode {
+                resolution,
+                refresh: 144
+            }
+            .to_string(),
+            "2560 × 1080 @ 144 Hz"
+        );
+        assert_eq!(
+            Mode {
+                resolution,
+                refresh: 1
+            }
+            .to_string(),
+            "2560 × 1080"
+        );
+    }
+
+    #[test]
+    fn refresh_rates_are_unique_real_and_highest_first() {
+        assert_eq!(
+            unique_refresh_rates([60, 144, 0, 60, 1, 120, 144]),
+            [144, 120, 60]
+        );
+        assert!(unique_refresh_rates([0, 1]).is_empty());
     }
 
     #[test]

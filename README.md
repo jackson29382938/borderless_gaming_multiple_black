@@ -97,6 +97,8 @@ becomes Desktop Mode. The selected Gaming resolution is remembered even when
 Press **Restore desktop mode** to bring back the captured resolution and
 reversible desktop settings. Windows minimized during activation stay minimized.
 
+To change a monitor's resolution without any of this, use [Screen resolution](#screen-resolution).
+
 Your loadout is saved automatically. **Application behavior** is a collapsed
 section at the bottom; open it for sounds, start-at-login behavior, minimized
 login launches, and window transparency.
@@ -120,6 +122,19 @@ everything is put back in Desktop Mode, at exit, and at the next start after a
 crash. The black covers can sit over the taskbar, so keep it on auto-hide (the
 default) when you use an area.
 
+### Screen resolution
+
+The **Screen resolution** section (collapsed, in Desktop Mode only) changes one
+monitor's resolution and refresh rate on its own: no game, no black covers, and
+no other monitor is touched. It acts on the monitor chosen in the profile card.
+
+- Pick a resolution and, if you like, a refresh rate, or press **Native** for the
+  monitor's own resolution, then press **Apply**
+- A 15 second **Keep** / **Revert** prompt follows, so a mode your screen cannot
+  show never strands you; if you do nothing, it reverts
+- **Keep** saves the mode to Windows; it also reverts if you quit the app or start
+  Gaming Mode first
+
 ### Freeze other open apps
 
 Pauses every other app that has a window, keeps its memory, and resumes it in
@@ -133,7 +148,7 @@ does not close anything or touch other virtual desktops.
 
 |                | Desktop Mode 🖥️               | Gaming Mode 🎮                |
 |----------------|--------------------------------|-------------------------------|
-| **Resolution** | Captured Desktop resolution    | Chosen Gaming resolution      |
+| **Resolution** | Captured Desktop resolution, or any one monitor changed on its own | Chosen Gaming resolution |
 | **Audio output** | Previous output restored     | Chosen Gaming output          |
 | **Taskbar**    | Original setting restored      | Auto-hide when selected       |
 | **Desktop**    | Icons and wallpaper restored   | Selected cleanup actions      |
