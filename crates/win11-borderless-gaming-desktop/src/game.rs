@@ -1,16 +1,33 @@
-use std::{path::Path, process::Command, thread, time::Duration};
+use std::{
+    collections::HashMap,
+    ffi::{OsString, c_void},
+    mem::size_of,
+    os::windows::ffi::OsStringExt,
+    path::{Path, PathBuf},
+    process::Command,
+    thread,
+    time::{Duration, Instant},
+};
 
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, RECT},
+        Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT},
+        Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+        System::Threading::{
+            GetCurrentProcessId, INFINITE, OpenProcess, PROCESS_NAME_WIN32,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
+            WaitForSingleObject,
+        },
         UI::WindowsAndMessaging::{
-            EnumWindows, GWL_STYLE, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-            HWND_TOP, IsWindowVisible, SWP_FRAMECHANGED, SWP_SHOWWINDOW, SetWindowLongPtrW,
-            SetWindowPos, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-            WS_THICKFRAME,
+            EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetWindow, GetWindowLongPtrW,
+            GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow,
+            IsWindowVisible, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER,
+            SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+            WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+            WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
         },
     },
-    core::BOOL,
+    core::{BOOL, PWSTR},
 };
 
 use crate::display::Bounds;
@@ -18,8 +35,75 @@ use crate::display::Bounds;
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const POLL_ATTEMPTS: u32 = 60;
 
-/// Starts `exe` and, when `bounds` is given, makes its window borderless on that area.
-pub fn launch(exe: &Path, bounds: Option<Bounds>) -> Result<(), String> {
+/// A launched game that quits sooner than this is assumed to be a launcher stub
+/// handing off to another process, so its exit does not end Gaming Mode.
+pub const LAUNCHER_HANDOFF_GRACE: Duration = Duration::from_secs(15);
+
+/// Windows owned by the shell rather than by an app the user would pick.
+const SHELL_PROCESSES: [&str; 6] = [
+    "explorer.exe",
+    "applicationframehost.exe",
+    "textinputhost.exe",
+    "searchhost.exe",
+    "shellexperiencehost.exe",
+    "startmenuexperiencehost.exe",
+];
+
+/// An app with a visible window, offered in the "running apps" picker.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RunningApp {
+    pub title: String,
+    pub exe: PathBuf,
+}
+
+/// How to put an adopted window back the way it was.
+#[derive(Clone, Copy, Debug)]
+pub struct Undo {
+    hwnd: HWND,
+    style: isize,
+    rect: RECT,
+}
+
+impl Undo {
+    pub fn apply(self) {
+        if !unsafe { IsWindow(Some(self.hwnd)) }.as_bool() {
+            return;
+        }
+        unsafe {
+            SetWindowLongPtrW(self.hwnd, GWL_STYLE, self.style);
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                self.rect.left,
+                self.rect.top,
+                self.rect.right - self.rect.left,
+                self.rect.bottom - self.rect.top,
+                SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+/// The process a mode switch is following.
+pub struct Started {
+    pub pid: u32,
+    /// The app was already running and was adopted rather than launched.
+    pub adopted: bool,
+    pub undo: Option<Undo>,
+}
+
+/// Adopts `exe` if it is already running, otherwise launches it. When `area` is
+/// given the window is made borderless on that rectangle.
+pub fn start(exe: &Path, area: Option<Bounds>) -> Result<Started, String> {
+    if let Some(window) = running_instance(exe) {
+        let undo = area.map(|area| adopt(window.hwnd, area));
+        return Ok(Started {
+            pid: window.pid,
+            adopted: true,
+            undo,
+        });
+    }
+
     let mut command = Command::new(exe);
     if let Some(dir) = exe.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         command.current_dir(dir);
@@ -27,11 +111,159 @@ pub fn launch(exe: &Path, bounds: Option<Bounds>) -> Result<(), String> {
     let child = command
         .spawn()
         .map_err(|error| format!("Could not start {}: {error}", exe.display()))?;
-    if let Some(bounds) = bounds {
-        let pid = child.id();
-        thread::spawn(move || place_window(pid, bounds));
+    let pid = child.id();
+    if let Some(area) = area {
+        thread::spawn(move || place_window(pid, area));
     }
+    Ok(Started {
+        pid,
+        adopted: false,
+        undo: None,
+    })
+}
+
+/// Calls `on_exit` once process `pid` has been running at least `grace` and quits.
+pub fn watch(
+    pid: u32,
+    grace: Duration,
+    on_exit: impl FnOnce() + Send + 'static,
+) -> Result<(), String> {
+    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }
+        .map_err(|error| format!("Could not watch process {pid}: {error}"))?;
+    // HANDLE is not Send; the raw value is, and the thread owns it from here on.
+    let raw = process.0 as isize;
+    let started = Instant::now();
+    thread::spawn(move || {
+        let process = HANDLE(raw as *mut c_void);
+        unsafe { WaitForSingleObject(process, INFINITE) };
+        let _ = unsafe { CloseHandle(process) };
+        if started.elapsed() >= grace {
+            on_exit();
+        }
+    });
     Ok(())
+}
+
+/// Visible apps the user could pick, one per executable, sorted by title.
+pub fn running_apps() -> Vec<RunningApp> {
+    let own = unsafe { GetCurrentProcessId() };
+    let mut paths: HashMap<u32, Option<PathBuf>> = HashMap::new();
+    let mut best: HashMap<String, (i64, RunningApp)> = HashMap::new();
+
+    for window in top_level_windows() {
+        if window.pid == own || !is_app_window(window.hwnd) {
+            continue;
+        }
+        let title = window_title(window.hwnd);
+        let exe = paths
+            .entry(window.pid)
+            .or_insert_with(|| process_path(window.pid));
+        let Some(exe) = exe.clone().filter(|_| !title.is_empty()) else {
+            continue;
+        };
+        let key = exe.to_string_lossy().to_lowercase();
+        let shell = exe.file_name().is_some_and(|name| {
+            SHELL_PROCESSES.contains(&name.to_string_lossy().to_lowercase().as_str())
+        });
+        if shell || best.get(&key).is_some_and(|(area, _)| *area >= window.area) {
+            continue;
+        }
+        best.insert(key, (window.area, RunningApp { title, exe }));
+    }
+
+    let mut apps = best.into_values().map(|(_, app)| app).collect::<Vec<_>>();
+    apps.sort_by_cached_key(|app| app.title.to_lowercase());
+    apps
+}
+
+pub(crate) struct Window {
+    pub(crate) hwnd: HWND,
+    pub(crate) pid: u32,
+    area: i64,
+}
+
+unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let windows = unsafe { &mut *(lparam.0 as *mut Vec<Window>) };
+    let mut rect = RECT::default();
+    let mut cloaked = 0_u32;
+    // Cloaked windows (other virtual desktops, suspended UWP apps) report as visible.
+    let _ = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    if cloaked == 0
+        && unsafe { IsWindowVisible(hwnd) }.as_bool()
+        && unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
+    {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        windows.push(Window {
+            hwnd,
+            pid,
+            area: i64::from(rect.right - rect.left) * i64::from(rect.bottom - rect.top),
+        });
+    }
+    true.into()
+}
+
+pub(crate) fn top_level_windows() -> Vec<Window> {
+    let mut windows = Vec::new();
+    let _ = unsafe { EnumWindows(Some(collect), LPARAM((&raw mut windows) as isize)) };
+    windows
+}
+
+/// A normal, user-facing window: unowned and not a tool palette.
+pub(crate) fn is_app_window(hwnd: HWND) -> bool {
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    unsafe { GetWindow(hwnd, GW_OWNER) }.is_err()
+        && (style & WS_EX_TOOLWINDOW.0 == 0 || style & WS_EX_APPWINDOW.0 != 0)
+}
+
+pub(crate) fn window_title(hwnd: HWND) -> String {
+    let mut buffer = [0_u16; 256];
+    let len = unsafe { GetWindowTextW(hwnd, &mut buffer) }.max(0) as usize;
+    String::from_utf16_lossy(&buffer[..len])
+}
+
+pub(crate) fn process_path(pid: u32) -> Option<PathBuf> {
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buffer = [0_u16; 1024];
+    let mut len = buffer.len() as u32;
+    let result = unsafe {
+        QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut len,
+        )
+    };
+    let _ = unsafe { CloseHandle(process) };
+    result.ok()?;
+    Some(PathBuf::from(OsString::from_wide(&buffer[..len as usize])))
+}
+
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
+    let normalize = |path: &Path| path.to_string_lossy().replace('/', "\\").to_lowercase();
+    normalize(a) == normalize(b)
+}
+
+/// The biggest visible window of any running copy of `exe`.
+fn running_instance(exe: &Path) -> Option<Window> {
+    let mut paths: HashMap<u32, Option<PathBuf>> = HashMap::new();
+    top_level_windows()
+        .into_iter()
+        .filter(|window| {
+            paths
+                .entry(window.pid)
+                .or_insert_with(|| process_path(window.pid))
+                .as_deref()
+                .is_some_and(|path| same_path(path, exe))
+        })
+        .max_by_key(|window| window.area)
 }
 
 // ponytail: matches by the launched PID only, so launcher stubs that hand off to another
@@ -53,32 +285,29 @@ fn place_window(pid: u32, bounds: Bounds) {
     }
 }
 
-struct Search {
-    pid: u32,
-    best: Option<(HWND, i64)>,
-}
-
-unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let search = unsafe { &mut *(lparam.0 as *mut Search) };
-    let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    let mut rect = RECT::default();
-    if pid == search.pid
-        && unsafe { IsWindowVisible(hwnd) }.as_bool()
-        && unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
-    {
-        let area = i64::from(rect.right - rect.left) * i64::from(rect.bottom - rect.top);
-        if search.best.is_none_or(|(_, best)| area > best) {
-            search.best = Some((hwnd, area));
-        }
-    }
-    true.into()
-}
-
 fn find_window(pid: u32) -> Option<HWND> {
-    let mut search = Search { pid, best: None };
-    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&mut search as *mut Search as isize)) };
-    search.best.map(|(hwnd, _)| hwnd)
+    top_level_windows()
+        .into_iter()
+        .filter(|window| window.pid == pid)
+        .max_by_key(|window| window.area)
+        .map(|window| window.hwnd)
+}
+
+/// Takes over an already-open window, remembering how to give it back.
+fn adopt(hwnd: HWND, bounds: Bounds) -> Undo {
+    let mut rect = RECT::default();
+    let _ = unsafe { GetWindowRect(hwnd, &mut rect) };
+    let undo = Undo {
+        hwnd,
+        style: unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) },
+        rect,
+    };
+    if unsafe { IsIconic(hwnd) }.as_bool() {
+        let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+    }
+    make_borderless(hwnd, bounds);
+    let _ = unsafe { SetForegroundWindow(hwnd) };
+    undo
 }
 
 fn make_borderless(hwnd: HWND, bounds: Bounds) {
@@ -100,11 +329,49 @@ fn make_borderless(hwnd: HWND, bounds: Bounds) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+
     use super::*;
 
     #[test]
-    fn launching_a_missing_exe_reports_an_error() {
-        let error = launch(Path::new(r"C:\definitely\missing\game.exe"), None).unwrap_err();
+    fn starting_a_missing_exe_reports_an_error() {
+        let error = start(Path::new(r"C:\definitely\missing\game.exe"), None)
+            .err()
+            .unwrap();
         assert!(error.contains("Could not start"), "{error}");
+    }
+
+    #[test]
+    fn a_process_path_is_found_and_matched_ignoring_case_and_slashes() {
+        let exe = std::env::current_exe().unwrap();
+        let found = process_path(std::process::id()).unwrap();
+        assert!(same_path(&found, &exe));
+
+        let sloppy = exe.to_string_lossy().replace('\\', "/").to_uppercase();
+        assert!(same_path(&found, Path::new(&sloppy)));
+    }
+
+    #[test]
+    fn watching_a_process_reports_its_exit() {
+        let mut child = Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        watch(child.id(), Duration::ZERO, move || {
+            let _ = sender.send(());
+        })
+        .unwrap();
+        child.wait().unwrap();
+        receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn a_quick_exit_inside_the_grace_period_is_ignored() {
+        let mut child = Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        watch(child.id(), Duration::from_secs(60), move || {
+            let _ = sender.send(());
+        })
+        .unwrap();
+        child.wait().unwrap();
+        assert!(receiver.recv_timeout(Duration::from_millis(500)).is_err());
     }
 }

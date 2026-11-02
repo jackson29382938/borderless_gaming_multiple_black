@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod area;
 mod audio;
 mod behavior;
+mod boost;
 mod display;
 mod game;
 mod gui;

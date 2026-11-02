@@ -30,11 +30,12 @@ use windows::{
     core::PCWSTR,
 };
 
-use crate::sound::{self, SoundCue};
+use crate::sound;
 use crate::{
     app::{self, ToggleOptions},
+    area,
     audio::{self, OutputDevice, OutputSnapshot},
-    behavior,
+    behavior, boost,
     display::{self, ChangeOutcome, DisplayError, Resolution},
     game,
 };
@@ -49,21 +50,16 @@ const MODE_STATE_FILE_NAME: &str = "mode-state.ron";
 const MODE_STATE_TEMP_FILE_NAME: &str = "mode-state.tmp";
 const EFRAME_WINDOW_STORAGE_KEY: &str = "window";
 const EFRAME_MEMORY_STORAGE_KEY: &str = "egui";
-const GAMING_COUNTDOWN_SECONDS: f64 = 3.0;
 const MODE_BUTTON_CLICK_ANIMATION_SECONDS: f64 = 0.16;
 const TRAY_BLINK_HALF_PERIOD_SECONDS: f64 = 0.5;
 const FIXED_SIZE_SETTLE_PASSES: u8 = 20;
-const WORDMARK_TEXTURE_HEIGHT: u32 = 96;
-const WORDMARK_DISPLAY_HEIGHT: f32 = 30.0;
-const WORDMARK_TEXTURE_OPTIONS: egui::TextureOptions =
-    egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
-const HEADER_HEIGHT: f32 = 50.0;
-const HEADER_CLOSE_CLEARANCE: f32 = 24.0;
 const WINDOW_WIDTH: f32 = 520.0;
 const MAIN_BOTTOM_INSET: i8 = 12;
-// Measured from the full rendered app so the application-behavior card keeps
-// a compact bottom inset in the fixed window.
-const WINDOW_HEIGHT: f32 = 993.0;
+// Measured from the rendered default layout (823 of content, Application
+// behavior collapsed) plus the 32 top margin, `MAIN_BOTTOM_INSET` and a pixel
+// for the last card's border. Taller layouts, like the custom screen-area
+// editor, scroll.
+const WINDOW_HEIGHT: f32 = 868.0;
 const TRANSPARENCY_CONTROL_HEIGHT: f32 = 66.0;
 const TRAY_OPEN_MENU_POSITION: u32 = 0;
 const WINDOW_SIZE: [f32; 2] = [WINDOW_WIDTH, WINDOW_HEIGHT];
@@ -74,10 +70,6 @@ const CARD_BORDER: Color32 = Color32::from_rgb(45, 54, 72);
 const TEXT_MUTED: Color32 = Color32::from_rgb(151, 161, 180);
 const ACCENT: Color32 = Color32::from_rgb(112, 98, 255);
 const ACCENT_HOVER: Color32 = Color32::from_rgb(130, 117, 255);
-// Keep these status colors in sync with the tray derivatives in `xtask`.
-const GAMING_GREEN: Color32 = Color32::from_rgb(74, 222, 128);
-const ACTIVATING_ORANGE: Color32 = Color32::from_rgb(249, 151, 71);
-const LED_OFF: Color32 = Color32::from_rgb(148, 156, 181);
 
 pub fn run() -> eframe::Result {
     let mut viewport = fixed_viewport(egui::ViewportBuilder::default().with_app_id(APP_ID));
@@ -125,6 +117,7 @@ fn fixed_viewport(mut viewport: egui::ViewportBuilder) -> egui::ViewportBuilder 
         .with_fullscreen(false)
         .with_maximized(false)
         .with_decorations(false)
+        .with_taskbar(true)
         .with_resizable(false)
         .with_maximize_button(false)
 }
@@ -151,6 +144,10 @@ struct FeatureChoices {
     minimize_all_windows: bool,
     // Only acts when the chosen monitor is not already the primary one.
     make_monitor_primary: bool,
+    // Where the game's picture sits on the monitor when the driver does not.
+    screen_area: area::ScreenArea,
+    // Freezes other windowed apps until Desktop Mode returns.
+    boost_apps: bool,
 }
 
 #[allow(clippy::derivable_impls)]
@@ -164,11 +161,22 @@ impl Default for FeatureChoices {
             desktop_background: true,
             minimize_all_windows: true,
             make_monitor_primary: true,
+            screen_area: area::ScreenArea::default(),
+            boost_apps: false,
         }
     }
 }
 
 impl FeatureChoices {
+    /// The software area replaces the driver mode, so only one of them acts.
+    fn uses_area(&self) -> bool {
+        self.change_resolution && self.screen_area.is_active()
+    }
+
+    fn changes_driver_resolution(&self) -> bool {
+        self.change_resolution && !self.screen_area.is_active()
+    }
+
     fn toggle_options(&self) -> ToggleOptions {
         ToggleOptions {
             taskbar_auto_hide: self.taskbar_auto_hide,
@@ -370,6 +378,13 @@ fn migrate_durable_mode_state(state: &mut DurableModeState) -> Result<bool, Stri
     }
 }
 
+/// A small crash-recovery file next to the mode state; its directory is created.
+pub(crate) fn recovery_file(name: &str) -> Option<PathBuf> {
+    let directory = eframe::storage_dir(APP_ID)?;
+    fs::create_dir_all(&directory).ok()?;
+    Some(directory.join(name))
+}
+
 fn mode_state_paths() -> Result<(PathBuf, PathBuf), String> {
     let directory = eframe::storage_dir(APP_ID)
         .ok_or_else(|| "Windows did not provide an application-data directory.".to_owned())?;
@@ -516,7 +531,6 @@ enum TrayCommand {
 enum ModeVisualState {
     Desktop,
     EnterPressed,
-    Countdown(u8),
     Activating,
     Gaming,
     RestorePressed,
@@ -526,7 +540,6 @@ enum ModeVisualState {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ModeTransitionState {
     EnterPressed(f64),
-    Countdown(f64),
     ApplyingGaming(f64),
     RestorePressed(f64),
     ApplyingDesktop(f64),
@@ -536,7 +549,6 @@ impl ModeTransitionState {
     fn started_at(self) -> f64 {
         match self {
             Self::EnterPressed(started_at)
-            | Self::Countdown(started_at)
             | Self::ApplyingGaming(started_at)
             | Self::RestorePressed(started_at)
             | Self::ApplyingDesktop(started_at) => started_at,
@@ -581,68 +593,6 @@ impl AudioPicker {
         self.devices = audio::output_devices()?;
         Ok(())
     }
-}
-
-struct ModeWordmark {
-    texture: egui::TextureHandle,
-    aspect_ratio: f32,
-}
-
-struct ModeWordmarks {
-    desktop: ModeWordmark,
-    gaming: ModeWordmark,
-}
-
-impl ModeWordmarks {
-    fn load(context: &egui::Context) -> Result<Self, image::ImageError> {
-        Ok(Self {
-            desktop: load_mode_wordmark(
-                context,
-                "desktop-mode-wordmark",
-                include_bytes!("../assets/runtime/desktop-mode-wordmark.png"),
-            )?,
-            gaming: load_mode_wordmark(
-                context,
-                "gaming-mode-wordmark",
-                include_bytes!("../assets/runtime/gaming-mode-wordmark.png"),
-            )?,
-        })
-    }
-
-    fn for_state(&self, state: ModeVisualState) -> &ModeWordmark {
-        if mode_uses_desktop_wordmark(state) {
-            &self.desktop
-        } else {
-            &self.gaming
-        }
-    }
-}
-
-fn mode_uses_desktop_wordmark(state: ModeVisualState) -> bool {
-    matches!(
-        state,
-        ModeVisualState::Desktop
-            | ModeVisualState::EnterPressed
-            | ModeVisualState::Countdown(_)
-            | ModeVisualState::Restoring
-    )
-}
-
-fn load_mode_wordmark(
-    context: &egui::Context,
-    name: &str,
-    bytes: &[u8],
-) -> Result<ModeWordmark, image::ImageError> {
-    let image = decode_png(bytes)?;
-    debug_assert_eq!(image.height(), WORDMARK_TEXTURE_HEIGHT);
-    let size = [image.width() as usize, image.height() as usize];
-    let color_image = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
-    let texture = context.load_texture(name, color_image, WORDMARK_TEXTURE_OPTIONS);
-
-    Ok(ModeWordmark {
-        texture,
-        aspect_ratio: size[0] as f32 / size[1] as f32,
-    })
 }
 
 fn decode_png(bytes: &[u8]) -> Result<image::RgbaImage, image::ImageError> {
@@ -761,13 +711,19 @@ fn activation_choices(features: &FeatureChoices, change_resolution: bool) -> Fea
     choices
 }
 
+/// The area's absolute rectangle on the chosen monitor, when it is in use.
+fn area_bounds(features: &FeatureChoices, monitor: &display::Monitor) -> Option<display::Bounds> {
+    features
+        .uses_area()
+        .then(|| features.screen_area.bounds(monitor.bounds))
+}
+
 struct GuiApp {
     settings: Settings,
     native_window: Option<HWND>,
     window_transparency_reapply_pending: bool,
     display: DisplayPicker,
     audio: AudioPicker,
-    mode_wordmarks: ModeWordmarks,
     errors: Vec<String>,
     pending_resolution: Option<(PendingResolution, String)>,
     tray_commands: Receiver<TrayCommand>,
@@ -778,12 +734,17 @@ struct GuiApp {
     tray_menu_state: ModeVisualState,
     mode_transition: Option<ModeTransitionState>,
     activation_changes_resolution: bool,
-    last_countdown_digit: Option<u8>,
     sound_player: sound::SoundPlayer,
     close_notice_open: bool,
     fixed_size_settle_passes: u8,
     restore_actions_failed: bool,
     quitting: bool,
+    // The game Gaming Mode is following: its exit sends the pid down this channel.
+    game_exit_sender: mpsc::Sender<u32>,
+    game_exits: Receiver<u32>,
+    watched_pid: Option<u32>,
+    game_undo: Option<game::Undo>,
+    running_apps: Vec<game::RunningApp>,
 }
 
 impl GuiApp {
@@ -792,7 +753,6 @@ impl GuiApp {
         start_minimized: bool,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         configure_context(&creation_context.egui_ctx);
-        let mode_wordmarks = ModeWordmarks::load(&creation_context.egui_ctx)?;
 
         let mut settings: Settings = creation_context
             .storage
@@ -862,6 +822,20 @@ impl GuiApp {
             errors.push(error);
         }
 
+        // A crash can leave the work area shrunk or apps frozen; the covers died
+        // with the process. Boost is not re-applied after a restart.
+        area::release();
+        boost::resume_all();
+        let monitors = display::monitors();
+        if gaming_mode
+            && let Some(features) = &settings.active_mode_features
+            && let Some(monitor) = resolve_monitor(&monitors, settings.gaming_monitor_id.as_deref())
+            && let Some(bounds) = area_bounds(features, monitor)
+            && let Err(error) = area::apply(monitor.bounds, bounds)
+        {
+            errors.push(format!("Screen area: {error}"));
+        }
+
         let mode_state = if gaming_mode {
             ModeVisualState::Gaming
         } else {
@@ -879,6 +853,8 @@ impl GuiApp {
             hide_to_tray(&creation_context.egui_ctx);
         }
 
+        let (game_exit_sender, game_exits) = mpsc::channel();
+
         Ok(Self {
             settings,
             native_window,
@@ -887,7 +863,6 @@ impl GuiApp {
             window_transparency_reapply_pending: !start_minimized,
             display,
             audio,
-            mode_wordmarks,
             errors,
             pending_resolution,
             tray_commands,
@@ -898,12 +873,16 @@ impl GuiApp {
             tray_menu_state: mode_state,
             mode_transition: None,
             activation_changes_resolution: true,
-            last_countdown_digit: None,
             sound_player: sound::SoundPlayer::default(),
             close_notice_open: false,
             fixed_size_settle_passes: 0,
             restore_actions_failed: false,
             quitting: false,
+            game_exit_sender,
+            game_exits,
+            watched_pid: None,
+            game_undo: None,
+            running_apps: game::running_apps(),
         })
     }
 
@@ -942,6 +921,13 @@ impl GuiApp {
         self.errors.clear();
         self.pending_resolution = None;
         let was_enabled = self.settings.gaming_mode_active;
+        if was_enabled {
+            self.release_game();
+            // Before the primary display and resolution go back: the area's
+            // coordinates belong to the layout it was applied on.
+            area::release();
+            boost::resume_all();
+        }
         let choices = if was_enabled {
             self.settings
                 .active_mode_features
@@ -954,7 +940,7 @@ impl GuiApp {
             let previous_pending_resolution = self.settings.pending_resolution;
             let previous_output_snapshot = self.settings.output_before_activation.clone();
             let previous_primary = self.settings.primary_before_activation.clone();
-            if choices.change_resolution {
+            if choices.changes_driver_resolution() {
                 // The restore point is whatever the chosen monitor runs right now.
                 let device = self.target_monitor().map(|monitor| monitor.device);
                 match display::resolution(device.as_deref()) {
@@ -998,7 +984,7 @@ impl GuiApp {
                 .then(app::taskbar_auto_hide_enabled);
             self.settings.pending_resolution = pending_resolution_for_mode(
                 true,
-                choices.change_resolution,
+                choices.changes_driver_resolution(),
                 self.settings.gaming_resolution,
             );
 
@@ -1048,6 +1034,22 @@ impl GuiApp {
                 }
             }
         }
+        if !was_enabled
+            && let Some(monitor) = self.target_monitor()
+            && let Some(bounds) = area_bounds(&choices, &monitor)
+            && let Err(error) = area::apply(monitor.bounds, bounds)
+        {
+            errors.push(format!("Screen area: {error}"));
+        }
+        if !was_enabled && choices.boost_apps {
+            let game_exe = self
+                .selected_profile_mut()
+                .map(|profile| profile.exe.trim().to_owned())
+                .filter(|exe| !exe.is_empty());
+            if let Err(error) = boost::suspend_others(game_exe.as_deref().map(Path::new)) {
+                errors.push(format!("Boost: {error}"));
+            }
+        }
         let audio_result = if choices.change_output_device {
             if was_enabled {
                 self.settings
@@ -1094,7 +1096,7 @@ impl GuiApp {
                 self.settings.taskbar_auto_hide_before_activation = None;
                 self.settings.pending_resolution = pending_resolution_for_mode(
                     false,
-                    choices.change_resolution,
+                    choices.changes_driver_resolution(),
                     self.settings.desktop_resolution,
                 );
                 self.settings.output_before_activation = None;
@@ -1164,12 +1166,9 @@ impl GuiApp {
         context.request_repaint();
     }
 
-    fn visual_state(&self, gaming_mode: bool, now: f64) -> ModeVisualState {
+    fn visual_state(&self, gaming_mode: bool) -> ModeVisualState {
         match (gaming_mode, self.mode_transition) {
             (false, Some(ModeTransitionState::EnterPressed(_))) => ModeVisualState::EnterPressed,
-            (false, Some(ModeTransitionState::Countdown(started_at))) => {
-                ModeVisualState::Countdown(countdown_digit(started_at, now))
-            }
             (false, Some(ModeTransitionState::ApplyingGaming(_))) => ModeVisualState::Activating,
             (true, Some(ModeTransitionState::RestorePressed(_))) => ModeVisualState::RestorePressed,
             (true, Some(ModeTransitionState::ApplyingDesktop(_))) => ModeVisualState::Restoring,
@@ -1201,30 +1200,14 @@ impl GuiApp {
         } else {
             ModeTransitionState::EnterPressed(now)
         });
-        self.last_countdown_digit = None;
         if self.settings.sounds_enabled {
-            if gaming_mode {
-                self.sound_player.warm_up();
-            } else if self.sound_player.prepare_countdown() {
-                // Digit 3 is already queued directly after the silent
-                // click-animation lead-in on the persistent output handle.
-                self.last_countdown_digit = Some(3);
-            }
+            self.sound_player.warm_up();
         }
         context.request_repaint();
     }
 
     fn clear_mode_transition(&mut self) {
         self.mode_transition = None;
-        self.last_countdown_digit = None;
-    }
-
-    fn sync_countdown_sound(&mut self, digit: u8) {
-        if mark_countdown_digit(&mut self.last_countdown_digit, digit)
-            && self.settings.sounds_enabled
-        {
-            self.sound_player.play(SoundCue::Countdown);
-        }
     }
 
     fn request_close_to_tray(&mut self, context: &egui::Context) {
@@ -1240,9 +1223,7 @@ impl GuiApp {
         match state {
             ModeVisualState::Desktop | ModeVisualState::EnterPressed => TrayIconState::Desktop,
             ModeVisualState::Gaming | ModeVisualState::RestorePressed => TrayIconState::Gaming,
-            ModeVisualState::Countdown(_)
-            | ModeVisualState::Activating
-            | ModeVisualState::Restoring => activating_tray_icon_state(
+            ModeVisualState::Activating | ModeVisualState::Restoring => activating_tray_icon_state(
                 self.mode_transition
                     .map_or(0.0, |transition| now - transition.started_at()),
             ),
@@ -1382,7 +1363,10 @@ impl GuiApp {
         }
     }
 
-    fn launch_selected_game(&mut self) {
+    /// Starts (or adopts, if already open) the selected game and follows it, so
+    /// quitting the game ends Gaming Mode. No profile or exe is fine: Gaming Mode
+    /// then only changes the desktop.
+    fn launch_selected_game(&mut self, context: &egui::Context) {
         let Some(exe) = self
             .selected_profile_mut()
             .map(|profile| profile.exe.trim().to_owned())
@@ -1391,9 +1375,41 @@ impl GuiApp {
             return;
         };
         // Fresh bounds: the resolution change may have moved or resized the monitor.
-        let bounds = self.target_monitor().map(|monitor| monitor.bounds);
-        if let Err(error) = game::launch(Path::new(&exe), bounds) {
-            self.errors.push(error);
+        let bounds = self.target_monitor().map(|monitor| {
+            area_bounds(&self.settings.features, &monitor).unwrap_or(monitor.bounds)
+        });
+        let started = match game::start(Path::new(&exe), bounds) {
+            Ok(started) => started,
+            Err(error) => {
+                self.errors.push(error);
+                return;
+            }
+        };
+        let pid = started.pid;
+        let sender = self.game_exit_sender.clone();
+        let context = context.clone();
+        let grace = if started.adopted {
+            Duration::ZERO
+        } else {
+            game::LAUNCHER_HANDOFF_GRACE
+        };
+        match game::watch(pid, grace, move || {
+            let _ = sender.send(pid);
+            context.request_repaint();
+        }) {
+            Ok(()) => {
+                self.watched_pid = Some(pid);
+                self.game_undo = started.undo;
+            }
+            Err(error) => self.errors.push(error),
+        }
+    }
+
+    /// Ends the follow-up on the current game and gives an adopted window its frame back.
+    fn release_game(&mut self) {
+        self.watched_pid = None;
+        if let Some(undo) = self.game_undo.take() {
+            undo.apply();
         }
     }
 
@@ -1425,71 +1441,6 @@ impl GuiApp {
         }
     }
 
-    fn show_header(&self, ui: &mut egui::Ui, state: ModeVisualState) {
-        let (rect, _) = ui.allocate_exact_size(
-            Vec2::new(ui.available_width(), HEADER_HEIGHT),
-            egui::Sense::hover(),
-        );
-        let wordmark = self.mode_wordmarks.for_state(state);
-        let wordmark_size = Vec2::new(
-            wordmark.aspect_ratio * WORDMARK_DISPLAY_HEIGHT,
-            WORDMARK_DISPLAY_HEIGHT,
-        );
-        let status_width = 20.0 + 8.0 + wordmark_size.x;
-        let status_right = rect.right() - HEADER_CLOSE_CLEARANCE;
-        let status_rect = egui::Rect::from_min_size(
-            egui::pos2(
-                status_right - status_width,
-                rect.center().y - wordmark_size.y * 0.5,
-            ),
-            Vec2::new(status_width, wordmark_size.y),
-        );
-        let title_rect = egui::Rect::from_min_max(
-            rect.min,
-            egui::pos2(status_rect.left() - 12.0, rect.bottom()),
-        );
-
-        let mut title_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(title_rect)
-                .layout(Layout::top_down(Align::LEFT)),
-        );
-        title_ui.spacing_mut().item_spacing.y = 3.0;
-        title_ui.label(
-            RichText::new("Borderless Gaming")
-                .size(24.0)
-                .strong()
-                .color(Color32::WHITE),
-        );
-        title_ui.label(
-            RichText::new("The perfect gaming XP in one click")
-                .size(13.0)
-                .color(TEXT_MUTED),
-        );
-
-        let mut status_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(status_rect)
-                .layout(Layout::left_to_right(Align::Center)),
-        );
-        status_ui.spacing_mut().item_spacing.x = 8.0;
-        mode_led(&mut status_ui, state);
-        status_ui
-            .add(
-                egui::Image::new(&wordmark.texture)
-                    .fit_to_exact_size(wordmark_size)
-                    .alt_text(match state {
-                        ModeVisualState::Desktop
-                        | ModeVisualState::EnterPressed
-                        | ModeVisualState::Countdown(_) => "Desktop mode",
-                        ModeVisualState::Activating => "Gaming mode activating",
-                        ModeVisualState::Gaming | ModeVisualState::RestorePressed => "Gaming mode",
-                        ModeVisualState::Restoring => "Desktop mode restoring",
-                    }),
-            )
-            .on_hover_text(mode_status_description(state));
-    }
-
     fn show_mode_button(&mut self, ui: &mut egui::Ui, state: ModeVisualState) {
         let (label, spinner) = mode_button_presentation(state);
 
@@ -1505,7 +1456,8 @@ impl GuiApp {
                     spinner,
                 )
             })
-            .inner;
+            .inner
+            .on_hover_text(mode_status_description(state));
 
         if response.clicked() {
             self.request_mode_toggle(ui.ctx(), ui.input(|input| input.time));
@@ -1592,6 +1544,37 @@ impl GuiApp {
                             .margin(Margin::symmetric(12, 8))
                             .font(FontId::proportional(13.5)),
                     );
+
+                    ui.add_space(6.0);
+                    let apps = self.running_apps.clone();
+                    let mut picked = None;
+                    let opened = egui::ComboBox::from_id_salt("running-app-combo")
+                        .width(ui.available_width())
+                        .selected_text(
+                            RichText::new("Pick from open apps")
+                                .size(13.5)
+                                .color(TEXT_MUTED),
+                        )
+                        .popup_style(resolution_combo_popup_style())
+                        .show_ui(ui, |ui| {
+                            if apps.is_empty() {
+                                ui.label(RichText::new("No open apps found").color(TEXT_MUTED));
+                            }
+                            for app in &apps {
+                                ui.selectable_value(
+                                    &mut picked,
+                                    Some(app.exe.clone()),
+                                    running_app_label(app),
+                                );
+                            }
+                        });
+                    // The list is rebuilt on each click so it shows what is open now.
+                    if opened.response.clicked() {
+                        self.running_apps = game::running_apps();
+                    }
+                    if let Some(exe) = picked {
+                        profile.exe = exe.display().to_string();
+                    }
                 }
 
                 ui.add_space(6.0);
@@ -1638,6 +1621,11 @@ impl GuiApp {
         let resolutions = self.display.resolutions.clone();
         let available_resolutions = self.display.available_resolutions.clone();
         let native_resolution = self.display.native;
+        let area_monitor = resolve_monitor(
+            &self.display.monitors,
+            self.settings.gaming_monitor_id.as_deref(),
+        )
+        .map(|monitor| monitor.bounds);
 
         card(ui, |ui| {
             ui.add_enabled_ui(!gaming_mode || self.restore_actions_failed, |ui| {
@@ -1666,6 +1654,14 @@ impl GuiApp {
                     &mut self.settings.features.make_monitor_primary,
                     "Make the chosen monitor primary",
                 );
+                accent_checkbox(
+                    ui,
+                    &mut self.settings.features.boost_apps,
+                    "Freeze other open apps",
+                )
+                .on_hover_text(
+                    "Pauses every other app with a window (not launchers, voice chat, capture or overlays) and resumes them when Desktop Mode returns.",
+                );
             });
 
             if gaming_mode && self.restore_actions_failed {
@@ -1693,6 +1689,18 @@ impl GuiApp {
                 native_resolution,
                 &mut self.settings.gaming_resolution,
             );
+            if self.settings.features.change_resolution
+                && let Some(monitor) = area_monitor
+            {
+                ui.add_enabled_ui(!gaming_mode || self.restore_actions_failed, |ui| {
+                    screen_area_controls(
+                        ui,
+                        &mut self.settings.features.screen_area,
+                        monitor,
+                        self.settings.gaming_resolution,
+                    );
+                });
+            }
 
             ui.add_space(7.0);
             ui.add_enabled_ui(!gaming_mode || self.restore_actions_failed, |ui| {
@@ -1715,6 +1723,12 @@ impl GuiApp {
         });
 
         if self.settings.gaming_resolution != previous_gaming_resolution {
+            let area = &mut self.settings.features.screen_area;
+            if let Some(resolution) = self.settings.gaming_resolution
+                && area.is_active()
+            {
+                (area.width, area.height) = (resolution.width, resolution.height);
+            }
             self.errors.clear();
             if cancel_pending_gaming_resolution(&mut self.settings.pending_resolution) {
                 self.pending_resolution = None;
@@ -1737,63 +1751,68 @@ impl GuiApp {
 
     fn show_application_behavior(&mut self, ui: &mut egui::Ui) {
         card(ui, |ui| {
-            ui.label(RichText::new("Application behavior").size(15.0).strong());
-            ui.add_space(4.0);
-
-            let previous_startup = self.settings.startup_at_login;
-            let startup_response =
-                accent_checkbox(ui, &mut self.settings.startup_at_login, "Start at login");
-            if startup_response.changed() {
-                let result = behavior::set_startup_at_login(
-                    self.settings.startup_at_login,
-                    self.settings.startup_minimized,
-                );
-                if let Err(error) = result {
-                    self.settings.startup_at_login = previous_startup;
-                    push_unique_error(&mut self.errors, error);
-                } else {
-                    remove_errors_containing(&mut self.errors, "Windows login setting");
-                }
-            }
-
-            let previous_minimized = self.settings.startup_minimized;
-            let minimized_response = accent_checkbox(
-                ui,
-                &mut self.settings.startup_minimized,
-                "Start minimized into the system tray",
-            );
-            if minimized_response.changed() && self.settings.startup_at_login {
-                if let Err(error) =
-                    behavior::set_startup_at_login(true, self.settings.startup_minimized)
-                {
-                    self.settings.startup_minimized = previous_minimized;
-                    push_unique_error(&mut self.errors, error);
-                } else {
-                    remove_errors_containing(&mut self.errors, "Windows login setting");
-                }
-            }
-
-            accent_checkbox(ui, &mut self.settings.sounds_enabled, "Enable sounds");
-
-            let previous_transparency = self.settings.window_transparency;
-            let transparency_response =
-                window_transparency_slider(ui, &mut self.settings.window_transparency);
-            if transparency_response.changed() {
-                let result = self.native_window.ok_or_else(|| {
-                    "Could not access the native window for transparency.".to_owned()
-                });
-                let result = result.and_then(|hwnd| {
-                    behavior::set_window_transparency(hwnd, self.settings.window_transparency)
-                });
-
-                if let Err(error) = result {
-                    self.settings.window_transparency = previous_transparency;
-                    push_unique_error(&mut self.errors, error);
-                } else {
-                    remove_errors_containing(&mut self.errors, "transparency");
-                }
-            }
+            egui::CollapsingHeader::new(RichText::new("Application behavior").size(15.0).strong())
+                .default_open(false)
+                .show(ui, |ui| self.show_application_behavior_options(ui));
         });
+    }
+
+    fn show_application_behavior_options(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+
+        let previous_startup = self.settings.startup_at_login;
+        let startup_response =
+            accent_checkbox(ui, &mut self.settings.startup_at_login, "Start at login");
+        if startup_response.changed() {
+            let result = behavior::set_startup_at_login(
+                self.settings.startup_at_login,
+                self.settings.startup_minimized,
+            );
+            if let Err(error) = result {
+                self.settings.startup_at_login = previous_startup;
+                push_unique_error(&mut self.errors, error);
+            } else {
+                remove_errors_containing(&mut self.errors, "Windows login setting");
+            }
+        }
+
+        let previous_minimized = self.settings.startup_minimized;
+        let minimized_response = accent_checkbox(
+            ui,
+            &mut self.settings.startup_minimized,
+            "Start minimized into the system tray",
+        );
+        if minimized_response.changed() && self.settings.startup_at_login {
+            if let Err(error) =
+                behavior::set_startup_at_login(true, self.settings.startup_minimized)
+            {
+                self.settings.startup_minimized = previous_minimized;
+                push_unique_error(&mut self.errors, error);
+            } else {
+                remove_errors_containing(&mut self.errors, "Windows login setting");
+            }
+        }
+
+        accent_checkbox(ui, &mut self.settings.sounds_enabled, "Enable sounds");
+
+        let previous_transparency = self.settings.window_transparency;
+        let transparency_response =
+            window_transparency_slider(ui, &mut self.settings.window_transparency);
+        if transparency_response.changed() {
+            let result = self
+                .native_window
+                .ok_or_else(|| "Could not access the native window for transparency.".to_owned());
+            let result = result.and_then(|hwnd| {
+                behavior::set_window_transparency(hwnd, self.settings.window_transparency)
+            });
+
+            if let Err(error) = result {
+                self.settings.window_transparency = previous_transparency;
+                push_unique_error(&mut self.errors, error);
+            } else {
+                remove_errors_containing(&mut self.errors, "transparency");
+            }
+        }
     }
 
     fn show_errors(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -2016,6 +2035,16 @@ impl eframe::App for GuiApp {
             self.use_dropped_game(&path);
         }
 
+        // Quitting the followed game ends Gaming Mode on its own.
+        while let Ok(pid) = self.game_exits.try_recv() {
+            if self.watched_pid == Some(pid) {
+                self.watched_pid = None;
+                if self.settings.gaming_mode_active {
+                    self.request_mode_toggle(context, now);
+                }
+            }
+        }
+
         let mut gaming_mode = self.settings.gaming_mode_active;
 
         if let Some(transition) = self.mode_transition {
@@ -2023,23 +2052,12 @@ impl eframe::App for GuiApp {
                 (false, ModeTransitionState::EnterPressed(clicked_at))
                     if mode_button_click_animation_finished(clicked_at, now) =>
                 {
-                    self.mode_transition = Some(ModeTransitionState::Countdown(now));
-                    self.sync_countdown_sound(3);
+                    // Render "Activating..." before running the synchronous
+                    // Windows actions on the following frame.
+                    self.mode_transition = Some(ModeTransitionState::ApplyingGaming(clicked_at));
                     context.request_repaint();
                 }
                 (false, ModeTransitionState::EnterPressed(_)) => {
-                    context.request_repaint_after(Duration::from_millis(16));
-                }
-                (false, ModeTransitionState::Countdown(started_at))
-                    if countdown_finished(started_at, now) =>
-                {
-                    // Render the final "Activating..." state before running the
-                    // synchronous Windows actions on the following frame.
-                    self.mode_transition = Some(ModeTransitionState::ApplyingGaming(started_at));
-                    context.request_repaint();
-                }
-                (false, ModeTransitionState::Countdown(_started_at)) => {
-                    self.sync_countdown_sound(countdown_digit(_started_at, now));
                     context.request_repaint_after(Duration::from_millis(16));
                 }
                 (false, ModeTransitionState::ApplyingGaming(_)) => {
@@ -2047,7 +2065,7 @@ impl eframe::App for GuiApp {
                     self.toggle_mode(context, frame);
                     gaming_mode = self.settings.gaming_mode_active;
                     if gaming_mode {
-                        self.launch_selected_game();
+                        self.launch_selected_game(context);
                     }
                 }
                 (true, ModeTransitionState::RestorePressed(clicked_at))
@@ -2071,7 +2089,7 @@ impl eframe::App for GuiApp {
             }
         }
 
-        let state = self.visual_state(gaming_mode, now);
+        let state = self.visual_state(gaming_mode);
         let tray_icon_state = self.desired_tray_icon_state(state, now);
         self.sync_tray_icon(tray_icon_state);
         self.sync_tray_menu(state);
@@ -2114,7 +2132,7 @@ impl eframe::App for GuiApp {
         }
 
         let gaming_mode = self.settings.gaming_mode_active;
-        let state = self.visual_state(gaming_mode, ui.input(|input| input.time));
+        let state = self.visual_state(gaming_mode);
 
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BACKGROUND).inner_margin(Margin {
@@ -2137,8 +2155,6 @@ impl eframe::App for GuiApp {
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        self.show_header(ui, state);
-                        ui.add_space(8.0);
                         self.show_mode_button(ui, state);
                         if !self.errors.is_empty() || self.pending_resolution.is_some() {
                             ui.add_space(9.0);
@@ -2166,6 +2182,13 @@ impl eframe::App for GuiApp {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         store_settings(storage, &self.settings);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Quitting while Gaming Mode is on must not leave apps frozen or the
+        // work area shrunk until the next start.
+        boost::resume_all();
+        area::release();
     }
 
     fn persist_egui_memory(&self) -> bool {
@@ -2448,6 +2471,169 @@ fn gaming_resolution_combo_box(
     });
 }
 
+const AREA_PREVIEW_MAX_HEIGHT: f32 = 120.0;
+const AREA_HANDLE: f32 = 14.0;
+
+/// Placement presets, an exact size and a to-scale monitor whose area can be
+/// dragged to move it and pulled by its corner to resize it.
+fn screen_area_controls(
+    ui: &mut egui::Ui,
+    area: &mut area::ScreenArea,
+    monitor: display::Bounds,
+    chosen: Option<Resolution>,
+) {
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Position").size(12.5).color(TEXT_MUTED));
+        for placement in area::Placement::ALL {
+            if ui
+                .selectable_label(area.placement == placement, placement.label())
+                .clicked()
+            {
+                let preferred = chosen.map_or((monitor.width, monitor.height), |resolution| {
+                    (resolution.width, resolution.height)
+                });
+                area.select(placement, monitor, preferred);
+            }
+        }
+    });
+    if !area.is_active() {
+        return;
+    }
+
+    let (mut width, mut height) = area.size_on(monitor);
+    let (mut x, mut y) = area.offset_on(monitor);
+    let custom = area.placement == area::Placement::Custom;
+    ui.horizontal(|ui| {
+        let sizes = area::MIN_SIZE.min(monitor.width)..=monitor.width;
+        ui.add(
+            egui::DragValue::new(&mut width)
+                .range(sizes)
+                .speed(4)
+                .prefix("W "),
+        );
+        let sizes = area::MIN_SIZE.min(monitor.height)..=monitor.height;
+        ui.add(
+            egui::DragValue::new(&mut height)
+                .range(sizes)
+                .speed(4)
+                .prefix("H "),
+        );
+        if custom {
+            let free_x = (monitor.width - width.min(monitor.width)) as i32;
+            let free_y = (monitor.height - height.min(monitor.height)) as i32;
+            ui.add(
+                egui::DragValue::new(&mut x)
+                    .range(0..=free_x)
+                    .speed(4)
+                    .prefix("X "),
+            );
+            ui.add(
+                egui::DragValue::new(&mut y)
+                    .range(0..=free_y)
+                    .speed(4)
+                    .prefix("Y "),
+            );
+        }
+    });
+    (area.width, area.height) = (width, height);
+    if custom {
+        (area.x, area.y) = (x, y);
+    }
+
+    ui.add_space(4.0);
+    area_preview(ui, area, monitor);
+    ui.add_space(2.0);
+    ui.label(
+        RichText::new("The monitor keeps its native mode; the rest of it is covered in black.")
+            .size(12.0)
+            .color(TEXT_MUTED),
+    );
+}
+
+fn area_preview(ui: &mut egui::Ui, area: &mut area::ScreenArea, monitor: display::Bounds) {
+    let scale = (ui.available_width() / monitor.width as f32)
+        .min(AREA_PREVIEW_MAX_HEIGHT / monitor.height as f32);
+    let size = Vec2::new(monitor.width as f32, monitor.height as f32) * scale;
+    let (row, _) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), size.y),
+        egui::Sense::hover(),
+    );
+    let screen = egui::Rect::from_center_size(row.center(), size);
+
+    let (width, height) = area.size_on(monitor);
+    let (x, y) = area.offset_on(monitor);
+    let rect = egui::Rect::from_min_size(
+        screen.min + Vec2::new(x as f32, y as f32) * scale,
+        Vec2::new(width as f32, height as f32) * scale,
+    );
+    let handle_rect = egui::Rect::from_min_size(
+        rect.right_bottom() - Vec2::splat(AREA_HANDLE),
+        Vec2::splat(AREA_HANDLE),
+    );
+    // Registered last, so the corner wins over the body underneath it.
+    let body = ui
+        .interact(
+            rect,
+            ui.make_persistent_id("area-body"),
+            egui::Sense::drag(),
+        )
+        .on_hover_cursor(egui::CursorIcon::Grab);
+    let handle = ui
+        .interact(
+            handle_rect,
+            ui.make_persistent_id("area-handle"),
+            egui::Sense::drag(),
+        )
+        .on_hover_cursor(egui::CursorIcon::ResizeNwSe);
+
+    if handle.dragged() {
+        let delta = handle.drag_delta() / scale;
+        let min_width = area::MIN_SIZE.min(monitor.width) as f32;
+        let min_height = area::MIN_SIZE.min(monitor.height) as f32;
+        area.width = (width as f32 + delta.x)
+            .clamp(min_width, (monitor.width as i32 - x) as f32)
+            .round() as u32;
+        area.height = (height as f32 + delta.y)
+            .clamp(min_height, (monitor.height as i32 - y) as f32)
+            .round() as u32;
+    } else if body.dragged() {
+        let delta = body.drag_delta() / scale;
+        let preferred = (width, height);
+        area.select(area::Placement::Custom, monitor, preferred);
+        area.x = (x as f32 + delta.x)
+            .round()
+            .clamp(0.0, (monitor.width - width) as f32) as i32;
+        area.y = (y as f32 + delta.y)
+            .round()
+            .clamp(0.0, (monitor.height - height) as f32) as i32;
+    }
+
+    let painter = ui.painter();
+    painter.rect(
+        screen,
+        CornerRadius::same(3),
+        Color32::BLACK,
+        Stroke::new(1.0, CARD_BORDER),
+        StrokeKind::Inside,
+    );
+    painter.rect(
+        rect,
+        CornerRadius::same(2),
+        Color32::from_rgba_unmultiplied(112, 98, 255, 90),
+        Stroke::new(1.5, ACCENT_HOVER),
+        StrokeKind::Inside,
+    );
+    painter.rect_filled(handle_rect.shrink(2.0), CornerRadius::same(2), ACCENT_HOVER);
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        format!("{width}×{height}"),
+        FontId::proportional(12.0),
+        Color32::WHITE,
+    );
+}
+
 fn gaming_output_combo_box(
     ui: &mut egui::Ui,
     devices: &[OutputDevice],
@@ -2710,81 +2896,28 @@ fn window_transparency_slider(ui: &mut egui::Ui, transparency: &mut u8) -> egui:
         .on_hover_text("0% is opaque; the safety limit is 80% transparency")
 }
 
+fn running_app_label(app: &game::RunningApp) -> String {
+    let file = app
+        .exe
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let label = format!("{file} — {}", app.title);
+    match label.char_indices().nth(56) {
+        Some((end, _)) => format!("{}…", &label[..end]),
+        None => label,
+    }
+}
+
 fn mode_status_description(state: ModeVisualState) -> String {
     match state {
         ModeVisualState::Desktop | ModeVisualState::EnterPressed => {
             "Desktop mode is active".to_owned()
-        }
-        ModeVisualState::Countdown(countdown) => {
-            format!("Gaming mode activates in {countdown}")
         }
         ModeVisualState::Activating => "Gaming mode is activating".to_owned(),
         ModeVisualState::Gaming | ModeVisualState::RestorePressed => {
             "Gaming mode is active".to_owned()
         }
         ModeVisualState::Restoring => "Desktop mode is restoring".to_owned(),
-    }
-}
-
-fn mode_led(ui: &mut egui::Ui, state: ModeVisualState) {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
-    let center = rect.center();
-    let painter = ui.painter();
-
-    let powered = !matches!(
-        state,
-        ModeVisualState::Desktop | ModeVisualState::EnterPressed
-    );
-    let gaming = matches!(
-        state,
-        ModeVisualState::Gaming | ModeVisualState::RestorePressed
-    );
-    let power_t = ui
-        .ctx()
-        .animate_bool_with_time(response.id.with("power"), powered, 0.30);
-    let green_t = ui
-        .ctx()
-        .animate_bool_with_time(response.id.with("green"), gaming, 0.24);
-    let active_color = mode_led_active_color(state, green_t);
-    let color = mix_color(LED_OFF, active_color, power_t);
-    let pulse = if matches!(
-        state,
-        ModeVisualState::Countdown(_) | ModeVisualState::Activating | ModeVisualState::Restoring
-    ) {
-        ui.ctx().request_repaint_after(Duration::from_millis(16));
-        let time = ui.input(|input| input.time);
-        0.5 + 0.5 * (time * std::f64::consts::TAU * 1.35).sin() as f32
-    } else {
-        0.35
-    };
-
-    painter.circle_filled(
-        center,
-        7.0 + power_t * (1.0 + pulse),
-        color_with_alpha(color, (18.0 + 36.0 * power_t * pulse) as u8),
-    );
-    painter.circle_filled(
-        center,
-        5.0 + 0.7 * power_t * pulse,
-        color_with_alpha(color, (58.0 + 42.0 * power_t) as u8),
-    );
-    painter.circle_filled(center, 3.5 + 0.7 * power_t, color);
-    if power_t > 0.05 {
-        painter.circle_filled(
-            center - Vec2::new(1.1, 1.1),
-            1.1,
-            mix_color(color, Color32::WHITE, 0.68).gamma_multiply(power_t),
-        );
-    }
-
-    response.on_hover_text(mode_status_description(state));
-}
-
-fn mode_led_active_color(state: ModeVisualState, green_t: f32) -> Color32 {
-    if matches!(state, ModeVisualState::Restoring) {
-        ACTIVATING_ORANGE
-    } else {
-        mix_color(ACTIVATING_ORANGE, GAMING_GREEN, green_t)
     }
 }
 
@@ -2948,25 +3081,8 @@ fn window_version_label(context: &egui::Context) {
         });
 }
 
-fn countdown_digit(started_at: f64, now: f64) -> u8 {
-    (3_i32 - (now - started_at).max(0.0).floor() as i32).clamp(1, 3) as u8
-}
-
-fn countdown_finished(started_at: f64, now: f64) -> bool {
-    now - started_at >= GAMING_COUNTDOWN_SECONDS
-}
-
 fn mode_button_click_animation_finished(clicked_at: f64, now: f64) -> bool {
     now - clicked_at >= MODE_BUTTON_CLICK_ANIMATION_SECONDS
-}
-
-fn mark_countdown_digit(last_digit: &mut Option<u8>, digit: u8) -> bool {
-    if *last_digit == Some(digit) {
-        return false;
-    }
-
-    *last_digit = Some(digit);
-    true
 }
 
 fn activating_tray_icon_state(elapsed: f64) -> TrayIconState {
@@ -2982,7 +3098,6 @@ fn tray_mode_menu_presentation(state: ModeVisualState) -> (String, bool) {
     match state {
         ModeVisualState::Desktop => ("Activate Gaming Mode".to_owned(), true),
         ModeVisualState::EnterPressed => ("Activate Gaming Mode".to_owned(), false),
-        ModeVisualState::Countdown(countdown) => (format!("Activating in {countdown}…"), false),
         ModeVisualState::Activating => ("Activating…".to_owned(), false),
         ModeVisualState::Gaming => ("Restore Desktop Mode".to_owned(), true),
         ModeVisualState::RestorePressed => ("Restore Desktop Mode".to_owned(), false),
@@ -2999,8 +3114,7 @@ fn mode_button_presentation(state: ModeVisualState) -> (String, bool) {
         ModeVisualState::Desktop | ModeVisualState::EnterPressed => {
             ("Activate gaming mode".to_owned(), false)
         }
-        ModeVisualState::Countdown(countdown) => (format!("Activating in {countdown}"), true),
-        ModeVisualState::Activating => ("Activating...".to_owned(), false),
+        ModeVisualState::Activating => ("Activating...".to_owned(), true),
         ModeVisualState::Gaming | ModeVisualState::RestorePressed => {
             ("Restore desktop mode".to_owned(), false)
         }
@@ -3132,19 +3246,6 @@ mod tests {
     }
 
     #[test]
-    fn gaming_countdown_displays_three_two_one_then_finishes() {
-        let started_at = 10.0;
-
-        assert_eq!(countdown_digit(started_at, 10.0), 3);
-        assert_eq!(countdown_digit(started_at, 10.999), 3);
-        assert_eq!(countdown_digit(started_at, 11.0), 2);
-        assert_eq!(countdown_digit(started_at, 12.0), 1);
-        assert_eq!(countdown_digit(started_at, 12.999), 1);
-        assert!(!countdown_finished(started_at, 12.999));
-        assert!(countdown_finished(started_at, 13.0));
-    }
-
-    #[test]
     fn mode_transition_waits_for_the_button_click_animation() {
         let clicked_at = 10.0;
 
@@ -3154,21 +3255,6 @@ mod tests {
             MODE_BUTTON_CLICK_ANIMATION_SECONDS,
             crate::sound::WARM_UP_MILLISECONDS as f64 / 1_000.0
         );
-    }
-
-    #[test]
-    fn countdown_sound_plays_once_per_visible_digit() {
-        let mut last_digit = None;
-
-        assert!(mark_countdown_digit(&mut last_digit, 3));
-        assert!(!mark_countdown_digit(&mut last_digit, 3));
-        assert!(mark_countdown_digit(&mut last_digit, 2));
-        assert!(!mark_countdown_digit(&mut last_digit, 2));
-        assert!(mark_countdown_digit(&mut last_digit, 1));
-        assert!(!mark_countdown_digit(&mut last_digit, 1));
-
-        last_digit = None;
-        assert!(mark_countdown_digit(&mut last_digit, 3));
     }
 
     #[test]
@@ -3575,10 +3661,6 @@ mod tests {
             ("Activate Gaming Mode".to_owned(), false)
         );
         assert_eq!(
-            tray_mode_menu_presentation(ModeVisualState::Countdown(2)),
-            ("Activating in 2…".to_owned(), false)
-        );
-        assert_eq!(
             tray_mode_menu_presentation(ModeVisualState::Activating),
             ("Activating…".to_owned(), false)
         );
@@ -3603,20 +3685,15 @@ mod tests {
     }
 
     #[test]
-    fn mode_button_tracks_click_countdown_and_apply_phases() {
+    fn mode_button_tracks_click_and_apply_phases() {
         assert_eq!(
             mode_button_presentation(ModeVisualState::EnterPressed),
             ("Activate gaming mode".to_owned(), false)
         );
         assert!(!mode_button_enabled(ModeVisualState::EnterPressed));
         assert_eq!(
-            mode_button_presentation(ModeVisualState::Countdown(1)),
-            ("Activating in 1".to_owned(), true)
-        );
-        assert!(!mode_button_enabled(ModeVisualState::Countdown(1)));
-        assert_eq!(
             mode_button_presentation(ModeVisualState::Activating),
-            ("Activating...".to_owned(), false)
+            ("Activating...".to_owned(), true)
         );
         assert!(!mode_button_enabled(ModeVisualState::Activating));
         assert_eq!(
@@ -3629,27 +3706,6 @@ mod tests {
             ("Restoring...".to_owned(), false)
         );
         assert!(!mode_button_enabled(ModeVisualState::Restoring));
-    }
-
-    #[test]
-    fn countdown_keeps_the_desktop_wordmark_until_activation() {
-        assert!(mode_uses_desktop_wordmark(ModeVisualState::Desktop));
-        assert!(mode_uses_desktop_wordmark(ModeVisualState::Countdown(3)));
-        assert!(mode_uses_desktop_wordmark(ModeVisualState::Countdown(1)));
-        assert!(!mode_uses_desktop_wordmark(ModeVisualState::Activating));
-        assert!(!mode_uses_desktop_wordmark(ModeVisualState::Gaming));
-    }
-
-    #[test]
-    fn restoring_led_is_immediately_orange() {
-        assert_eq!(
-            mode_led_active_color(ModeVisualState::Restoring, 1.0),
-            ACTIVATING_ORANGE
-        );
-        assert_eq!(
-            mode_led_active_color(ModeVisualState::Gaming, 1.0),
-            GAMING_GREEN
-        );
     }
 
     #[test]
@@ -3729,74 +3785,84 @@ mod tests {
 
     #[test]
     fn fixed_window_height_preserves_the_measured_outer_inset() {
-        assert_eq!(WINDOW_SIZE, [520.0, 993.0]);
+        assert_eq!(WINDOW_SIZE, [520.0, 868.0]);
     }
 
     #[test]
     fn final_card_border_fits_inside_scroll_clip() {
-        let context = egui::Context::default();
-        configure_context(&context);
-        let output = context.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    Vec2::from(WINDOW_SIZE),
-                )),
-                ..Default::default()
-            },
-            |ui| {
-                egui::CentralPanel::default()
-                    .frame(Frame::new().inner_margin(Margin {
-                        left: 24,
-                        right: 24,
-                        top: 32,
-                        bottom: MAIN_BOTTOM_INSET,
-                    }))
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .scroll_bar_visibility(
-                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
-                            )
-                            .show(ui, |ui| {
-                                // The application-behavior card begins here in the normal layout.
-                                ui.allocate_exact_size(Vec2::new(1.0, 696.0), egui::Sense::hover());
-                                card(ui, |ui| {
-                                    ui.label(
-                                        RichText::new("Application behavior").size(15.0).strong(),
+        // Lays out the collapsed application-behavior card after `spacer` pixels
+        // and returns the card rect with the bottom of its scroll clip.
+        fn final_card(spacer: f32) -> (egui::Rect, f32) {
+            let context = egui::Context::default();
+            configure_context(&context);
+            let output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::from(WINDOW_SIZE),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::new().inner_margin(Margin {
+                            left: 24,
+                            right: 24,
+                            top: 32,
+                            bottom: MAIN_BOTTOM_INSET,
+                        }))
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .auto_shrink([false, false])
+                                .scroll_bar_visibility(
+                                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                                )
+                                .show(ui, |ui| {
+                                    ui.allocate_exact_size(
+                                        Vec2::new(1.0, spacer),
+                                        egui::Sense::hover(),
                                     );
-                                    ui.add_space(4.0);
-                                    let mut checked = false;
-                                    accent_checkbox(ui, &mut checked, "Start at login");
-                                    accent_checkbox(
-                                        ui,
-                                        &mut checked,
-                                        "Start minimized into the system tray",
-                                    );
-                                    accent_checkbox(ui, &mut checked, "Enable sounds");
-                                    window_transparency_slider(ui, &mut 0);
+                                    card(ui, |ui| {
+                                        egui::CollapsingHeader::new(
+                                            RichText::new("Application behavior")
+                                                .size(15.0)
+                                                .strong(),
+                                        )
+                                        .default_open(false)
+                                        .show(ui, |_| {});
+                                    });
                                 });
-                            });
-                    });
-            },
-        );
-        let card_shape = output
-            .shapes
-            .iter()
-            .find(|shape| {
-                matches!(
-                    &shape.shape, egui::epaint::Shape::Rect(rect) if rect.fill == CARD
-                )
-            })
-            .expect("application behavior card was painted");
-        if let egui::epaint::Shape::Rect(rect) = &card_shape.shape {
-            assert!(
-                rect.rect.bottom() + 1.0 <= card_shape.clip_rect.bottom(),
-                "card bottom {} is clipped at {}",
-                rect.rect.bottom(),
-                card_shape.clip_rect.bottom()
+                        });
+                },
             );
+            let card_shape = output
+                .shapes
+                .iter()
+                .find(|shape| {
+                    matches!(
+                        &shape.shape, egui::epaint::Shape::Rect(rect) if rect.fill == CARD
+                    )
+                })
+                .expect("application behavior card was painted");
+            let egui::epaint::Shape::Rect(rect) = &card_shape.shape else {
+                unreachable!("matched a rect above");
+            };
+            (rect.rect, card_shape.clip_rect.bottom())
         }
+
+        // Where the default layout (measured from the running app) ends. The
+        // probe run, with no spacer, shows the item spacing before the card.
+        const DEFAULT_CONTENT_HEIGHT: f32 = 823.0;
+        let top_margin = 32.0;
+        let (probe, _) = final_card(0.0);
+        let gap = probe.top() - top_margin;
+        let (card_rect, clip_bottom) = final_card(DEFAULT_CONTENT_HEIGHT - probe.height() - gap);
+
+        assert!(
+            card_rect.bottom() + 1.0 <= clip_bottom,
+            "card bottom {} is clipped at {clip_bottom}",
+            card_rect.bottom()
+        );
     }
 
     #[test]
@@ -3845,35 +3911,5 @@ mod tests {
 
         assert!(label_size.x > 50.0);
         assert!(label_size.y > 10.0);
-    }
-
-    #[test]
-    fn mode_wordmarks_fit_beside_the_header_and_close_button() {
-        for bytes in [
-            include_bytes!("../assets/runtime/desktop-mode-wordmark.png").as_slice(),
-            include_bytes!("../assets/runtime/gaming-mode-wordmark.png").as_slice(),
-        ] {
-            let image = decode_png(bytes).unwrap();
-            let aspect_ratio = image.width() as f32 / image.height() as f32;
-
-            assert_eq!(image.height(), WORDMARK_TEXTURE_HEIGHT);
-            assert!(aspect_ratio * WORDMARK_DISPLAY_HEIGHT <= 205.0);
-        }
-    }
-
-    #[test]
-    fn mode_wordmarks_use_linear_mipmap_antialiasing() {
-        assert_eq!(
-            WORDMARK_TEXTURE_OPTIONS.magnification,
-            egui::TextureFilter::Linear
-        );
-        assert_eq!(
-            WORDMARK_TEXTURE_OPTIONS.minification,
-            egui::TextureFilter::Linear
-        );
-        assert_eq!(
-            WORDMARK_TEXTURE_OPTIONS.mipmap_mode,
-            Some(egui::TextureFilter::Linear)
-        );
     }
 }

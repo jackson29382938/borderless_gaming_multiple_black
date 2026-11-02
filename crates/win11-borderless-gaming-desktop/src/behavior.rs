@@ -10,7 +10,7 @@ use windows::{
         },
         UI::WindowsAndMessaging::{
             GWL_EXSTYLE, GetWindowLongPtrW, IsWindowVisible, LWA_ALPHA, SetLayeredWindowAttributes,
-            SetWindowLongPtrW, WS_EX_LAYERED,
+            SetWindowLongPtrW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
         },
     },
     core::w,
@@ -113,10 +113,13 @@ pub fn set_startup_at_login(enabled: bool, minimized: bool) -> Result<(), String
 }
 
 /// Applies whole-window opacity while keeping the window safely interactive.
+///
+/// Also keeps the borderless window listed on the taskbar: winit rewrites the
+/// extended style whenever the window is shown, so both are repaired together.
 pub fn set_window_transparency(hwnd: HWND, transparency_percent: u8) -> Result<(), String> {
     let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
     unsafe {
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as isize);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, taskbar_layered_style(style));
     }
 
     unsafe {
@@ -128,6 +131,10 @@ pub fn set_window_transparency(hwnd: HWND, transparency_percent: u8) -> Result<(
         )
     }
     .map_err(|error| format!("Could not change window transparency: {error}"))
+}
+
+fn taskbar_layered_style(style: isize) -> isize {
+    (style | WS_EX_LAYERED.0 as isize | WS_EX_APPWINDOW.0 as isize) & !(WS_EX_TOOLWINDOW.0 as isize)
 }
 
 /// Returns whether Windows has made the native app window visible.
@@ -292,6 +299,15 @@ mod tests {
             &r#""C:\Games\app.exe".old --minimized"#.encode_utf16().chain([0]).collect::<Vec<_>>(),
             Path::new(r"C:\Games\app.exe")
         ));
+    }
+
+    #[test]
+    fn window_style_is_layered_and_on_the_taskbar() {
+        let style = taskbar_layered_style(WS_EX_TOOLWINDOW.0 as isize);
+
+        assert_ne!(style & WS_EX_LAYERED.0 as isize, 0);
+        assert_ne!(style & WS_EX_APPWINDOW.0 as isize, 0);
+        assert_eq!(style & WS_EX_TOOLWINDOW.0 as isize, 0);
     }
 
     #[test]

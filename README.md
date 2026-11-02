@@ -55,27 +55,38 @@ opened it.
 Gaming Mode can:
 
 - switch the monitor you pick (any connected display, primary by default) to your chosen resolution when **Change resolution** is checked
+- shrink the picture to a smaller area of that monitor, centered, at the top, or anywhere you drag it (see [Screen area](#screen-area))
 - make that monitor the Windows primary display (so overlays such as NVIDIA's show on the game's screen), then put the original primary back in Desktop Mode
-- launch a saved game and make its window borderless on that monitor
+- start a saved game, or take over one that is already open, and make its window borderless on that monitor
+- return to Desktop Mode by itself when that game quits
+- **Freeze other open apps** so nothing else competes with the game
 - switch Windows to a chosen audio output device, then restore the previous output in Desktop Mode
 - auto-hide the taskbar
 - hide desktop icons
 - replace the wallpaper with solid black
 - minimize open windows
 
+Gaming Mode switches on the moment you press the button; there is no countdown,
+and no game is required. With no game selected it still applies every checked
+action, so you can, for example, only shorten a monitor that a laptop partly
+covers.
+
 Each game gets a profile: press **New** (or drop the game's `.exe` onto the
 window), choose its monitor, resolution, audio output and cleanup options, and
-they are saved with the profile. Next time, open the app, select the profile and
-press the mode button. The game starts once Gaming Mode is on. Profiles can be
-edited only in Desktop Mode, and a saved monitor that is unplugged falls back to
-the primary one. The primary-display switch only happens when the chosen monitor
-is not already primary, keeps the monitors' physical layout, and the original
-primary is remembered on disk so Desktop Mode restores it even after a crash.
-Windows saves the new primary in its display settings, so if the app is ever
-force-closed in Gaming Mode, open it again and press **Restore desktop mode**.
-The window is moved once, a few seconds after launch, and games
-running as administrator or launcher stubs that hand off to another process are
-not repositioned.
+they are saved with the profile. To use a game that is already running, pick it
+from **Pick from open apps**. Next time, open the app, select the profile and
+press the mode button. If the game is not running it starts; if it is, its
+window is moved onto the chosen monitor. Profiles can be edited only in Desktop
+Mode, and a saved monitor that is unplugged falls back to the primary one. A game
+window is placed once; games running as administrator, and launcher stubs that
+hand off to another process, are not repositioned.
+
+The primary-display switch only happens when the chosen monitor is not already
+primary. It is checked with Windows before it is applied, keeps the monitors'
+physical layout, and the original primary is remembered on disk so Desktop Mode
+restores it even after a crash. Windows saves the new primary in its display
+settings, so if the app is ever force-closed in Gaming Mode, open it again and
+press **Restore desktop mode**.
 
 Every action is optional. Launch the app first at your everyday resolution; that
 becomes Desktop Mode. The selected Gaming resolution is remembered even when
@@ -83,8 +94,37 @@ becomes Desktop Mode. The selected Gaming resolution is remembered even when
 Press **Restore desktop mode** to bring back the captured resolution and
 reversible desktop settings. Windows minimized during activation stay minimized.
 
-Your loadout is saved automatically. Sounds, start-at-login behavior, minimized
-login launches, and window transparency have their own controls too.
+Your loadout is saved automatically. **Application behavior** is a collapsed
+section at the bottom; open it for sounds, start-at-login behavior, minimized
+login launches, and window transparency.
+
+### Screen area
+
+Display drivers cannot place a lower resolution on a larger monitor, so the app
+keeps the monitor's native mode and covers the rest in black. After checking
+**Change resolution**, pick a **Position**:
+
+- **Driver**: no emulation, Windows and the display driver decide
+- **Centered**: the chosen size, in the middle both ways
+- **Top**: the chosen size, at the top and centered across
+- **Custom**: set `W`, `H`, `X` and `Y`, or drag the preview box to move it and
+  its bottom-right corner to resize it
+
+The same controls give you a custom size, so a laptop that covers the bottom of
+an external monitor can be handled by choosing a shorter height at the top. The
+game window is placed inside the area, maximized windows are held inside it, and
+everything is put back in Desktop Mode, at exit, and at the next start after a
+crash. The black covers can sit over the taskbar, so keep it on auto-hide (the
+default) when you use an area.
+
+### Freeze other open apps
+
+Pauses every other app that has a window, keeps its memory, and resumes it in
+Desktop Mode. Windows itself, launchers (Steam, Epic, EA, Ubisoft, Battle.net,
+GOG), voice chat, capture and overlay tools, and your game are never frozen. A
+list of what was frozen is kept on disk, so a crash cannot leave anything stuck;
+the next start resumes it. It freezes the apps open when Gaming Mode starts and
+does not close anything or touch other virtual desktops.
 
 ### Two modes. One purple button.
 
@@ -94,12 +134,13 @@ login launches, and window transparency have their own controls too.
 | **Audio output** | Previous output restored     | Chosen Gaming output          |
 | **Taskbar**    | Original setting restored      | Auto-hide when selected       |
 | **Desktop**    | Icons and wallpaper restored   | Selected cleanup actions      |
-| **Status LED** | Cool gray                      | Bright green                  |
+| **Primary display** | Original primary restored | Chosen monitor                |
+| **Other apps** | Running normally               | Frozen when selected          |
 
 ### Stays out of your way
 
 - Closing the window or pressing `Alt+F4` hides the app in the system tray.
-- A normal Windows minimize still minimizes to the taskbar.
+- The app has its own taskbar button and also floats free; a normal Windows minimize minimizes to the taskbar.
 - Double-clicking the tray icon switches modes.
 - Right-clicking it opens the app, switches modes, quits, and shows your loadout.
 - Only one instance runs; launching it again brings the existing window forward.

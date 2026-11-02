@@ -6,12 +6,14 @@ use windows::{
         Devices::Display::{
             DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
             DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE, DISPLAYCONFIG_DEVICE_INFO_HEADER,
-            DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_ROTATION_ROTATE90,
-            DISPLAYCONFIG_ROTATION_ROTATE270, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
-            DISPLAYCONFIG_TARGET_PREFERRED_MODE, DisplayConfigGetDeviceInfo,
-            GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+            DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO,
+            DISPLAYCONFIG_ROTATION_ROTATE90, DISPLAYCONFIG_ROTATION_ROTATE270,
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_PREFERRED_MODE,
+            DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
+            QueryDisplayConfig, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_SAVE_TO_DATABASE,
+            SDC_USE_SUPPLIED_DISPLAY_CONFIG, SDC_VALIDATE, SetDisplayConfig,
         },
-        Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND, POINTL},
+        Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_FOUND, ERROR_SUCCESS, HWND, POINTL},
         Graphics::Gdi::{
             CDS_NORESET, CDS_SET_PRIMARY, CDS_TEST, CDS_TYPE, CDS_UPDATEREGISTRY,
             ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE, DISP_CHANGE_BADDUALVIEW,
@@ -98,6 +100,7 @@ pub enum DisplayError {
     ValidationFailed(ChangeError),
     ApplyFailed(ChangeError),
     PrimaryChangeFailed(ChangeError),
+    LayoutRejected(i32),
 }
 
 impl fmt::Display for DisplayError {
@@ -134,6 +137,12 @@ impl fmt::Display for DisplayError {
                     "Windows could not change the primary display: {error}"
                 )
             }
+            Self::LayoutRejected(code) => {
+                write!(
+                    formatter,
+                    "Windows rejected the new display layout (code {code})"
+                )
+            }
         }
     }
 }
@@ -147,7 +156,8 @@ impl std::error::Error for DisplayError {
             Self::NoResolutions
             | Self::CurrentResolutionUnavailable
             | Self::NativeResolutionUnavailable
-            | Self::DisplayConfigurationFailed(_) => None,
+            | Self::DisplayConfigurationFailed(_)
+            | Self::LayoutRejected(_) => None,
         }
     }
 }
@@ -360,8 +370,10 @@ pub fn set_resolution(
 /// Windows pins the primary display at (0,0), so every monitor is moved by the
 /// same offset and the physical layout stays intact. A monitor that is gone or
 /// already primary is a no-op.
-// ponytail: no rollback if a middle step fails; the queued registry updates stay
-// until the next successful change. Revisit if drivers reject this in practice.
+///
+/// Tries the display-config (CCD) API first, the same one the Settings app uses,
+/// because some drivers reject the legacy per-monitor `ChangeDisplaySettingsExW`
+/// path with `DISP_CHANGE_FAILED`. The legacy path stays as a fallback.
 pub fn set_primary(id: &str) -> Result<(), DisplayError> {
     let monitors = monitors();
     let Some(target) = monitors
@@ -371,7 +383,81 @@ pub fn set_primary(id: &str) -> Result<(), DisplayError> {
         return Ok(());
     };
 
-    for monitor in &monitors {
+    let ccd = set_primary_ccd(&target.device);
+    if ccd.is_ok() && is_primary(id) {
+        return Ok(());
+    }
+
+    set_primary_legacy(&monitors, target).map_err(|legacy| ccd.err().unwrap_or(legacy))
+}
+
+fn is_primary(id: &str) -> bool {
+    monitors()
+        .iter()
+        .any(|monitor| monitor.id == id && monitor.primary)
+}
+
+/// Shifts the whole active desktop so the `device` source sits at (0,0).
+fn set_primary_ccd(device: &str) -> Result<(), DisplayError> {
+    let (paths, mut modes) = active_display_configuration()?;
+    let origin = paths
+        .iter()
+        .find(|path| {
+            source_gdi_device_name(path)
+                .is_some_and(|name| from_wide(&name).eq_ignore_ascii_case(device))
+        })
+        .and_then(|path| source_position(path, &modes))
+        .ok_or(DisplayError::LayoutRejected(ERROR_NOT_FOUND.0 as i32))?;
+    shift_sources(&mut modes, origin);
+
+    // Validate first so an unsupported layout never half-applies.
+    let flags = SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
+    let result = unsafe { SetDisplayConfig(Some(&paths), Some(&modes), SDC_VALIDATE | flags) };
+    if result != ERROR_SUCCESS.0 as i32 {
+        return Err(DisplayError::LayoutRejected(result));
+    }
+
+    let result = unsafe {
+        SetDisplayConfig(
+            Some(&paths),
+            Some(&modes),
+            SDC_APPLY | SDC_SAVE_TO_DATABASE | flags,
+        )
+    };
+    if result != ERROR_SUCCESS.0 as i32 {
+        return Err(DisplayError::LayoutRejected(result));
+    }
+    Ok(())
+}
+
+fn source_position(
+    path: &DISPLAYCONFIG_PATH_INFO,
+    modes: &[DISPLAYCONFIG_MODE_INFO],
+) -> Option<POINTL> {
+    let mode = modes.get(unsafe { path.sourceInfo.Anonymous.modeInfoIdx } as usize)?;
+    // Only a source entry has a valid `sourceMode`; don't read the union otherwise.
+    if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+        return None;
+    }
+    Some(unsafe { mode.Anonymous.sourceMode.position })
+}
+
+/// Moves every source so `origin` becomes (0,0), keeping their relative layout.
+fn shift_sources(modes: &mut [DISPLAYCONFIG_MODE_INFO], origin: POINTL) {
+    for mode in modes
+        .iter_mut()
+        .filter(|mode| mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+    {
+        let position = unsafe { &mut mode.Anonymous.sourceMode.position };
+        position.x -= origin.x;
+        position.y -= origin.y;
+    }
+}
+
+// ponytail: no rollback if a middle step fails; the queued registry updates stay
+// until the next successful change. Revisit if drivers reject this in practice.
+fn set_primary_legacy(monitors: &[Monitor], target: &Monitor) -> Result<(), DisplayError> {
+    for monitor in monitors {
         let device = wide(Some(&monitor.device));
         let mut mode = current_mode(&device)?;
         mode.dmFields |= DM_POSITION;
@@ -611,6 +697,36 @@ mod tests {
         assert_eq!((to_small.x, to_small.y), (-1920, 200));
         let back = shifted(big, small);
         assert_eq!((back.x, back.y), (1920, -200));
+    }
+
+    #[test]
+    fn shifting_sources_moves_the_target_to_the_origin_and_skips_other_modes() {
+        let source = |x, y| {
+            let mut mode = DISPLAYCONFIG_MODE_INFO {
+                infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+                ..Default::default()
+            };
+            mode.Anonymous.sourceMode.position = POINTL { x, y };
+            mode
+        };
+        let mut modes = [
+            source(0, 0),
+            source(1920, -200),
+            DISPLAYCONFIG_MODE_INFO::default(),
+        ];
+
+        shift_sources(&mut modes, POINTL { x: 1920, y: -200 });
+
+        let positions = modes
+            .iter()
+            .take(2)
+            .map(|mode| {
+                let position = unsafe { mode.Anonymous.sourceMode.position };
+                (position.x, position.y)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(positions, [(-1920, 200), (0, 0)]);
+        assert_ne!(modes[2].infoType, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE);
     }
 
     #[test]

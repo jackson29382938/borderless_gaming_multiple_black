@@ -19,7 +19,6 @@ static WARM_UP_PCM: [u8; WARM_UP_PCM_BYTES] = [0; WARM_UP_PCM_BYTES];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SoundCue {
-    Countdown,
     GamingEnter,
     GamingLeave,
 }
@@ -27,7 +26,6 @@ pub(crate) enum SoundCue {
 impl SoundCue {
     fn wav(self) -> &'static [u8] {
         match self {
-            Self::Countdown => include_bytes!("../assets/runtime/countdown.wav"),
             Self::GamingEnter => include_bytes!("../assets/runtime/gaming-enter.wav"),
             Self::GamingLeave => include_bytes!("../assets/runtime/gaming-leave.wav"),
         }
@@ -182,25 +180,7 @@ impl SoundPlayer {
         self.player.as_mut()
     }
 
-    /// Opens and exercises the output during the button animation, then queues
-    /// digit 3 on the same handle with no cold-start gap.
-    pub(crate) fn prepare_countdown(&mut self) -> bool {
-        let Some(player) = self.player() else {
-            return false;
-        };
-        player.reap_finished();
-        if !player.pending.is_empty() {
-            return false;
-        }
-        if player.queue(&WARM_UP_PCM, false) && player.queue(SoundCue::Countdown.pcm(), true) {
-            return true;
-        }
-
-        self.player = None;
-        false
-    }
-
-    /// Primes restoration audio without keeping a looping silent stream alive.
+    /// Primes the output during the button animation so the cue has no cold-start gap.
     pub(crate) fn warm_up(&mut self) {
         let Some(player) = self.player() else {
             return;
@@ -265,11 +245,7 @@ mod tests {
     fn warm_up_matches_the_click_animation_and_cue_pcm_format() {
         assert_eq!(WARM_UP_PCM.len(), 48_000 * 2 * 160 / 1_000);
         assert!(WARM_UP_PCM.iter().all(|sample| *sample == 0));
-        for cue in [
-            SoundCue::Countdown,
-            SoundCue::GamingEnter,
-            SoundCue::GamingLeave,
-        ] {
+        for cue in [SoundCue::GamingEnter, SoundCue::GamingLeave] {
             assert_eq!(&cue.wav()[0..4], b"RIFF");
             assert_eq!(cue.pcm().len(), cue.wav().len() - WAV_HEADER_BYTES);
         }
