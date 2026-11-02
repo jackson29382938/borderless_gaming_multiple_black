@@ -1,2 +1,6 @@
 [alias]
 xtask = "run --target-dir target/xtask --color always --package xtask --bin xtask --"
+
+# Link the C runtime statically so the release is one exe with no VC++ redistributable.
+[target.'cfg(windows)']
+rustflags = ["-C", "target-feature=+crt-static"]
