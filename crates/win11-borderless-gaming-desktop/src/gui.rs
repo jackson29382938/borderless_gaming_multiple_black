@@ -1393,7 +1393,7 @@ impl GuiApp {
         } else {
             game::LAUNCHER_HANDOFF_GRACE
         };
-        match game::watch(pid, grace, move || {
+        match game::watch(pid, started.job, grace, move || {
             let _ = sender.send(pid);
             context.request_repaint();
         }) {

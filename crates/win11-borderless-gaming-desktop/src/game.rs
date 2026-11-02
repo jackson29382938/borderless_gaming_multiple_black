@@ -2,9 +2,9 @@ use std::{
     collections::HashMap,
     ffi::{OsString, c_void},
     mem::size_of,
-    os::windows::ffi::OsStringExt,
+    os::windows::{ffi::OsStringExt, io::AsRawHandle},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command},
     thread,
     time::{Duration, Instant},
 };
@@ -13,6 +13,12 @@ use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT},
         Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+        System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_LIMIT_INFORMATION,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+            JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+        },
         System::Threading::{
             GetCurrentProcessId, INFINITE, OpenProcess, PROCESS_NAME_WIN32,
             PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
@@ -27,7 +33,7 @@ use windows::{
             WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
         },
     },
-    core::{BOOL, PWSTR},
+    core::{BOOL, PCWSTR, PWSTR},
 };
 
 use crate::display::Bounds;
@@ -84,12 +90,74 @@ impl Undo {
     }
 }
 
+/// A Job Object holding a launched game and everything it starts, so a stub that
+/// hands off to the real game executable is still followed until all of it quits.
+pub struct Job(isize);
+
+impl Job {
+    fn handle(&self) -> HANDLE {
+        HANDLE(self.0 as *mut c_void)
+    }
+
+    /// An empty job, or `None` if Windows refuses one.
+    fn create() -> Option<Self> {
+        let handle = unsafe { CreateJobObjectW(None, PCWSTR::null()) }.ok()?;
+        let job = Self(handle.0 as isize);
+        // Let a child that explicitly breaks away still launch, just untracked.
+        let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+            BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
+                LimitFlags: JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        unsafe {
+            SetInformationJobObject(
+                job.handle(),
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        }
+        .ok()?;
+        Some(job)
+    }
+
+    fn assign(&self, child: &Child) -> windows::core::Result<()> {
+        unsafe { AssignProcessToJobObject(self.handle(), HANDLE(child.as_raw_handle())) }
+    }
+
+    /// True while any process in the job runs; a failed query counts as running
+    /// so a hiccup never ends Gaming Mode under a live game.
+    fn is_running(&self) -> bool {
+        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        let queried = unsafe {
+            QueryInformationJobObject(
+                Some(self.handle()),
+                JobObjectBasicAccountingInformation,
+                (&raw mut info).cast(),
+                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                None,
+            )
+        };
+        queried.is_err() || info.ActiveProcesses > 0
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.handle()) };
+    }
+}
+
 /// The process a mode switch is following.
 pub struct Started {
     pub pid: u32,
     /// The app was already running and was adopted rather than launched.
     pub adopted: bool,
     pub undo: Option<Undo>,
+    /// Set for a launched game, so processes it hands off to are followed too.
+    pub job: Option<Job>,
 }
 
 /// Adopts `exe` if it is already running, otherwise launches it. When `area` is
@@ -101,6 +169,7 @@ pub fn start(exe: &Path, area: Option<Bounds>) -> Result<Started, String> {
             pid: window.pid,
             adopted: true,
             undo,
+            job: None,
         });
     }
 
@@ -112,6 +181,9 @@ pub fn start(exe: &Path, area: Option<Bounds>) -> Result<Started, String> {
         .spawn()
         .map_err(|error| format!("Could not start {}: {error}", exe.display()))?;
     let pid = child.id();
+    // ponytail: joined just after spawn, so a stub's first instants go untracked;
+    // CREATE_SUSPENDED would close that gap if a launcher ever races it.
+    let job = Job::create().filter(|job| job.assign(&child).is_ok());
     if let Some(area) = area {
         thread::spawn(move || place_window(pid, area));
     }
@@ -119,20 +191,34 @@ pub fn start(exe: &Path, area: Option<Bounds>) -> Result<Started, String> {
         pid,
         adopted: false,
         undo: None,
+        job,
     })
 }
 
-/// Calls `on_exit` once process `pid` has been running at least `grace` and quits.
+/// Calls `on_exit` once process `pid` (and, with a `job`, everything it started)
+/// has been running at least `grace` and quits.
 pub fn watch(
     pid: u32,
+    job: Option<Job>,
     grace: Duration,
     on_exit: impl FnOnce() + Send + 'static,
 ) -> Result<(), String> {
+    let started = Instant::now();
+    if let Some(job) = job {
+        thread::spawn(move || {
+            while job.is_running() {
+                thread::sleep(POLL_INTERVAL);
+            }
+            if started.elapsed() >= grace {
+                on_exit();
+            }
+        });
+        return Ok(());
+    }
     let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }
         .map_err(|error| format!("Could not watch process {pid}: {error}"))?;
     // HANDLE is not Send; the raw value is, and the thread owns it from here on.
     let raw = process.0 as isize;
-    let started = Instant::now();
     thread::spawn(move || {
         let process = HANDLE(raw as *mut c_void);
         unsafe { WaitForSingleObject(process, INFINITE) };
@@ -355,7 +441,7 @@ mod tests {
     fn watching_a_process_reports_its_exit() {
         let mut child = Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
         let (sender, receiver) = mpsc::channel();
-        watch(child.id(), Duration::ZERO, move || {
+        watch(child.id(), None, Duration::ZERO, move || {
             let _ = sender.send(());
         })
         .unwrap();
@@ -364,10 +450,30 @@ mod tests {
     }
 
     #[test]
+    fn a_stub_that_hands_off_is_followed_until_its_child_quits() {
+        // `start /b` leaves ping running after cmd itself has exited.
+        let mut stub = Command::new("cmd")
+            .args(["/c", "start /b ping -n 5 127.0.0.1 > nul"])
+            .spawn()
+            .unwrap();
+        let job = Job::create()
+            .filter(|job| job.assign(&stub).is_ok())
+            .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        watch(stub.id(), Some(job), Duration::ZERO, move || {
+            let _ = sender.send(());
+        })
+        .unwrap();
+        stub.wait().unwrap();
+        assert!(receiver.recv_timeout(Duration::from_millis(1500)).is_err());
+        receiver.recv_timeout(Duration::from_secs(15)).unwrap();
+    }
+
+    #[test]
     fn a_quick_exit_inside_the_grace_period_is_ignored() {
         let mut child = Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
         let (sender, receiver) = mpsc::channel();
-        watch(child.id(), Duration::from_secs(60), move || {
+        watch(child.id(), None, Duration::from_secs(60), move || {
             let _ = sender.send(());
         })
         .unwrap();

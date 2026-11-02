@@ -79,7 +79,10 @@ press the mode button. If the game is not running it starts; if it is, its
 window is moved onto the chosen monitor. Profiles can be edited only in Desktop
 Mode, and a saved monitor that is unplugged falls back to the primary one. A game
 window is placed once; games running as administrator, and launcher stubs that
-hand off to another process, are not repositioned.
+hand off to another process, are not repositioned. Gaming Mode ends when the
+game and everything it started has quit, so a stub that runs the real game
+executable is followed; one that hands off to an unrelated launcher is not, and
+you press **Restore desktop mode** yourself.
 
 The primary-display switch only happens when the chosen monitor is not already
 primary. It is checked with Windows before it is applied, keeps the monitors'
