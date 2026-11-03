@@ -154,9 +154,7 @@ struct FeatureChoices {
     make_monitor_primary: bool,
     // Where the game's picture sits on the monitor when the driver does not.
     screen_area: area::ScreenArea,
-    // Freezes other windowed apps until Desktop Mode returns.
-    boost_apps: bool,
-    // Minimizing and freezing leave the windows and apps of other monitors alone.
+    // Minimizing, freezing and quitting apps leave other monitors alone.
     single_display: bool,
 }
 
@@ -172,7 +170,6 @@ impl Default for FeatureChoices {
             minimize_all_windows: true,
             make_monitor_primary: true,
             screen_area: area::ScreenArea::default(),
-            boost_apps: false,
             single_display: false,
         }
     }
@@ -922,6 +919,9 @@ struct GuiApp {
     resolution_tool: ResolutionTool,
     // Where the windows sat before Gaming Mode minimized them.
     window_layout: Option<layout::Layout>,
+    // How many apps the Freeze button paused, and what the last app button did.
+    frozen_apps: usize,
+    apps_note: String,
 }
 
 impl GuiApp {
@@ -1067,6 +1067,8 @@ impl GuiApp {
             running_apps: game::running_apps(),
             resolution_tool: ResolutionTool::default(),
             window_layout: None,
+            frozen_apps: 0,
+            apps_note: String::new(),
         };
         app.refresh_resolution_tool();
         Ok(app)
@@ -1105,6 +1107,7 @@ impl GuiApp {
 
     fn toggle_mode(&mut self, context: &egui::Context, frame: &mut eframe::Frame) {
         self.errors.clear();
+        self.apps_note.clear();
         self.pending_resolution = None;
         // Monitors the Screen resolution card changed go back first: Gaming Mode
         // records the live resolution as the one to restore.
@@ -1116,6 +1119,7 @@ impl GuiApp {
             // coordinates belong to the layout it was applied on.
             area::release();
             boost::resume_all();
+            self.frozen_apps = 0;
         }
         let choices = if was_enabled {
             self.settings
@@ -1238,14 +1242,6 @@ impl GuiApp {
             && let Err(error) = area::apply(GAMING_AREA_KEY, monitor.bounds, bounds)
         {
             errors.push(format!("Screen area: {error}"));
-        }
-        if !was_enabled && choices.boost_apps {
-            let game_exe = self.selected_game_exe();
-            // Asked again: a primary switch moved the monitor's coordinates.
-            let only = choices.scope(self.target_monitor().as_ref());
-            if let Err(error) = boost::suspend_others(game_exe.as_deref().map(Path::new), only) {
-                errors.push(format!("Boost: {error}"));
-            }
         }
         let audio_result = if choices.change_output_device {
             if was_enabled {
@@ -2044,21 +2040,16 @@ impl GuiApp {
                 );
                 accent_checkbox(
                     ui,
-                    &mut self.settings.features.boost_apps,
-                    "Freeze other open apps",
-                )
-                .on_hover_text(
-                    "Pauses every other app with a window (not launchers, voice chat, capture or overlays) and resumes them when Desktop Mode returns.",
-                );
-                accent_checkbox(
-                    ui,
                     &mut self.settings.features.single_display,
                     "Only affect the chosen monitor",
                 )
                 .on_hover_text(
-                    "Minimizing and freezing leave the windows and apps on your other monitors alone. An app with a window on another monitor is not frozen. The desktop background, icons and taskbar always apply to every monitor.",
+                    "Minimizing, freezing and quitting apps leave the windows and apps on your other monitors alone. An app with a window on another monitor is not frozen or closed. The desktop background, icons and taskbar always apply to every monitor.",
                 );
             });
+
+            ui.add_space(6.0);
+            self.show_other_app_buttons(ui);
 
             if gaming_mode && self.restore_actions_failed {
                 ui.add_space(3.0);
@@ -2142,6 +2133,70 @@ impl GuiApp {
                 self.errors.push(format!(
                     "Could not save the updated Gaming audio output: {error}"
                 ));
+            }
+        }
+    }
+
+    /// Freeze or quit the other open apps the moment a button is pressed, in
+    /// either mode; no game has to be started.
+    fn show_other_app_buttons(&mut self, ui: &mut egui::Ui) {
+        const GAP: f32 = 8.0;
+        let size = Vec2::new((ui.available_width() - GAP) / 2.0, 36.0);
+        let frozen = self.frozen_apps > 0;
+        let (mut freeze, mut quit) = (false, false);
+        ui.add_enabled_ui(self.mode_transition.is_none(), |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = GAP;
+                let label = if frozen {
+                    "Resume frozen apps"
+                } else {
+                    "Freeze other apps"
+                };
+                freeze = animated_text_button(ui, label, size, AnimatedButtonTone::Secondary, false)
+                    .on_hover_text(
+                        "Pauses every other app with a window right now, and again resumes them when pressed once more or when Desktop Mode returns. Launchers, voice chat, capture and overlay tools, and the selected game are left alone.",
+                    )
+                    .clicked();
+                quit = animated_text_button(
+                    ui,
+                    "Quit other apps",
+                    size,
+                    AnimatedButtonTone::Secondary,
+                    false,
+                )
+                .on_hover_text(
+                    "Asks every other app with a window to close, like its close button: an app with unsaved work asks first, and one that hides in the tray may stay open. Launchers, voice chat, capture and overlay tools, and the selected game are left alone.",
+                )
+                .clicked();
+            });
+        });
+        if !self.apps_note.is_empty() {
+            ui.add_space(3.0);
+            ui.label(RichText::new(&self.apps_note).size(12.0).color(TEXT_MUTED));
+        }
+        if !freeze && !quit {
+            return;
+        }
+
+        self.errors.clear();
+        let game_exe = self.selected_game_exe();
+        let game_path = game_exe.as_deref().map(Path::new);
+        let only = self.settings.features.scope(self.target_monitor().as_ref());
+        if quit {
+            let count = boost::close_others(game_path, only);
+            self.frozen_apps = 0;
+            self.apps_note = format!("Asked {} to close.", app_count(count));
+        } else if frozen {
+            boost::resume_all();
+            self.frozen_apps = 0;
+            self.apps_note = "Resumed the frozen apps.".to_owned();
+        } else {
+            match boost::suspend_others(game_path, only) {
+                Ok(count) => {
+                    self.frozen_apps = count;
+                    self.apps_note = format!("Froze {}.", app_count(count));
+                }
+                Err(error) => self.errors.push(format!("Freeze: {error}")),
             }
         }
     }
@@ -2910,6 +2965,10 @@ fn push_unique_error(errors: &mut Vec<String>, error: String) {
 
 fn remove_errors_containing(errors: &mut Vec<String>, fragment: &str) {
     errors.retain(|error| !error.contains(fragment));
+}
+
+fn app_count(count: usize) -> String {
+    format!("{count} app{}", if count == 1 { "" } else { "s" })
 }
 
 fn request_fixed_window_size(context: &egui::Context) {
@@ -4185,6 +4244,17 @@ mod tests {
         .unwrap();
 
         assert!(settings.features.change_resolution);
+    }
+
+    #[test]
+    fn saved_boost_apps_choice_from_older_versions_is_ignored() {
+        let settings: Settings =
+            ron::from_str("(settings_version:2,features:(boost_apps:true,single_display:true))")
+                .unwrap();
+
+        assert!(settings.features.single_display);
+        assert_eq!(app_count(1), "1 app");
+        assert_eq!(app_count(3), "3 apps");
     }
 
     #[test]

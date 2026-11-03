@@ -1,4 +1,4 @@
-//! Boost: freezes the other apps that have a window while Gaming Mode is on.
+//! Boost: freezes or closes the other apps that have a window, on request.
 //!
 //! Frozen processes stop using CPU and disk but keep their memory, so nothing
 //! is lost. Every freeze is written to a recovery file so a crash cannot leave
@@ -7,11 +7,12 @@
 use std::{collections::HashSet, fs, path::Path};
 
 use windows::Win32::{
-    Foundation::{CloseHandle, FILETIME, HANDLE},
+    Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, WPARAM},
     System::Threading::{
         GetCurrentProcessId, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
         PROCESS_SUSPEND_RESUME,
     },
+    UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE},
 };
 
 use crate::{display::Bounds, game, gui, layout};
@@ -53,24 +54,14 @@ unsafe extern "system" {
     fn NtResumeProcess(process: HANDLE) -> i32;
 }
 
-/// Freezes every other app with a window. Returns how many were frozen.
-/// With `only`, apps that also have a window off that monitor stay awake: a
-/// process cannot be frozen for one display alone.
-///
-/// ponytail: one snapshot at activation; windows opened later stay awake.
-/// Only the process that owns the window freezes, so a browser's helper
-/// processes keep running. Add a periodic sweep if that matters.
-pub(crate) fn suspend_others(
-    game_exe: Option<&Path>,
-    only: Option<Bounds>,
-) -> Result<usize, String> {
-    resume_all();
+/// Every other app with a window, as its process id and those windows. Skips
+/// this app, protected apps and, with `only`, apps that also have a window off
+/// that monitor: a process cannot be frozen or closed for one display alone.
+fn others(game_exe: Option<&Path>, only: Option<Bounds>) -> Vec<(u32, Vec<HWND>)> {
     let own = unsafe { GetCurrentProcessId() };
     let windows_dir = std::env::var("SystemRoot")
         .unwrap_or_else(|_| r"C:\Windows".to_owned())
         .to_lowercase();
-    let mut seen = HashSet::new();
-    let mut frozen = Vec::new();
     let windows = game::top_level_windows();
     let elsewhere: HashSet<u32> = only
         .map(|bounds| {
@@ -82,25 +73,40 @@ pub(crate) fn suspend_others(
         })
         .unwrap_or_default();
 
+    let mut apps: Vec<(u32, Vec<HWND>)> = Vec::new();
     for window in windows {
         if window.pid == own
             || elsewhere.contains(&window.pid)
             || !game::is_app_window(window.hwnd)
             || game::window_title(window.hwnd).is_empty()
-            || !seen.insert(window.pid)
         {
             continue;
         }
-        let Some(path) = game::process_path(window.pid) else {
-            continue;
-        };
-        if is_protected(&path, game_exe, &windows_dir) {
-            continue;
-        }
-        if let Some(stamp) = suspend(window.pid) {
-            frozen.push((window.pid, stamp));
+        match apps.iter_mut().find(|(pid, _)| *pid == window.pid) {
+            Some((_, hwnds)) => hwnds.push(window.hwnd),
+            None => apps.push((window.pid, vec![window.hwnd])),
         }
     }
+    apps.retain(|(pid, _)| {
+        game::process_path(*pid).is_some_and(|path| !is_protected(&path, game_exe, &windows_dir))
+    });
+    apps
+}
+
+/// Freezes every other app with a window. Returns how many were frozen.
+///
+/// ponytail: one snapshot when asked; windows opened later stay awake.
+/// Only the process that owns the window freezes, so a browser's helper
+/// processes keep running. Add a periodic sweep if that matters.
+pub(crate) fn suspend_others(
+    game_exe: Option<&Path>,
+    only: Option<Bounds>,
+) -> Result<usize, String> {
+    resume_all();
+    let frozen: Vec<(u32, u64)> = others(game_exe, only)
+        .into_iter()
+        .filter_map(|(pid, _)| Some((pid, suspend(pid)?)))
+        .collect();
 
     // A freeze nothing remembers could never be undone, so undo it now.
     if let Err(error) = record(&frozen) {
@@ -108,6 +114,21 @@ pub(crate) fn suspend_others(
         return Err(error);
     }
     Ok(frozen.len())
+}
+
+/// Asks every other app with a window to close, the way its close button
+/// would, so an app with unsaved work still asks first. Returns how many apps
+/// were asked. Frozen apps are thawed first, since a frozen app cannot answer.
+///
+/// ponytail: a polite WM_CLOSE only; an app that hides to the tray or ignores
+/// it stays open. Add a force-kill after a wait if that matters.
+pub(crate) fn close_others(game_exe: Option<&Path>, only: Option<Bounds>) -> usize {
+    resume_all();
+    let apps = others(game_exe, only);
+    for hwnd in apps.iter().flat_map(|(_, hwnds)| hwnds) {
+        let _ = unsafe { PostMessageW(Some(*hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+    }
+    apps.len()
 }
 
 /// Thaws everything this app froze, including before a crash. Idempotent.

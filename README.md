@@ -59,18 +59,21 @@ Gaming Mode can:
 - make that monitor the Windows primary display (so overlays such as NVIDIA's show on the game's screen), then put the original primary back in Desktop Mode
 - start a saved game, or take over one that is already open, and make its window borderless on that monitor
 - return to Desktop Mode by itself when that game quits
-- **Freeze other open apps** so nothing else competes with the game
 - switch Windows to a chosen audio output device, then restore the previous output in Desktop Mode
 - auto-hide the taskbar
 - hide desktop icons
 - replace the wallpaper with solid black
 - minimize open windows, then put each one back exactly as it was (see [Window layout](#window-layout))
-- **Only affect the chosen monitor**: minimizing and freezing leave your other monitors alone
+- **Only affect the chosen monitor**: minimizing, freezing and quitting apps leave your other monitors alone
 
 Gaming Mode switches on the moment you press the button; there is no countdown,
 and no game is required. With no game selected it still applies every checked
 action, so you can, for example, only shorten a monitor that a laptop partly
 covers.
+
+Two buttons under the checkboxes act on the spot, in either mode, without
+starting Gaming Mode or a game: **Freeze other apps** and **Quit other apps**
+(see [Freeze or quit other apps](#freeze-or-quit-other-apps)).
 
 Each game gets a profile: press **New** (or drop the game's `.exe` onto the
 window), choose its monitor, resolution, audio output and cleanup options, and
@@ -157,16 +160,26 @@ minimized stays minimized. Windows you opened during the game stay where they
 are, and the layout is kept in memory only, so it is lost if the app restarts
 while a mode is on. The app's own window is left alone.
 
-### Freeze other open apps
+### Freeze or quit other apps
 
-Pauses every other app that has a window, keeps its memory, and resumes it in
-Desktop Mode. With **Only affect the chosen monitor**, an app is frozen only
-when every one of its windows is on that monitor; an app with a window elsewhere
-keeps running, since a process cannot be frozen for one display alone. Windows itself, launchers (Steam, Epic, EA, Ubisoft, Battle.net,
-GOG), voice chat, capture and overlay tools, and your game are never frozen. A
-list of what was frozen is kept on disk, so a crash cannot leave anything stuck;
-the next start resumes it. It freezes the apps open when Gaming Mode starts and
-does not close anything or touch other virtual desktops.
+Both buttons work the moment you press them, in Desktop Mode or Gaming Mode.
+Select your game's profile first so it is left alone.
+
+- **Freeze other apps** pauses every other app that has a window and keeps its
+  memory. The button becomes **Resume frozen apps**; frozen apps also resume when
+  Desktop Mode returns, when the app quits, and at the next start after a crash
+  (a list of what was frozen is kept on disk). Gaming Mode no longer freezes
+  anything by itself.
+- **Quit other apps** asks each of them to close, as its own close button
+  would. An app with unsaved work asks first, and one that hides in the tray may
+  stay open. Quitting cannot be undone.
+
+With **Only affect the chosen monitor**, an app is touched only when every one
+of its windows is on that monitor; an app with a window elsewhere is left alone,
+since a process cannot be frozen or closed for one display alone. Windows
+itself, launchers (Steam, Epic, EA, Ubisoft, Battle.net, GOG), voice chat,
+capture and overlay tools, and your game are never touched. Only apps open at
+the moment of the press are affected, and other virtual desktops are ignored.
 
 ### Two modes. One purple button.
 
@@ -177,7 +190,7 @@ does not close anything or touch other virtual desktops.
 | **Taskbar**    | Original setting restored      | Auto-hide when selected       |
 | **Desktop**    | Icons and wallpaper restored   | Selected cleanup actions      |
 | **Primary display** | Original primary restored | Chosen monitor                |
-| **Other apps** | Running normally               | Frozen when selected          |
+| **Other apps** | Running normally               | Frozen or quit by the buttons |
 
 ### Stays out of your way
 
