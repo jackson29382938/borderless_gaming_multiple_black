@@ -119,7 +119,7 @@ pub fn taskbar_auto_hide_enabled() -> bool {
     (current_state & ABS_AUTOHIDE as usize) != 0
 }
 
-fn set_taskbar_auto_hide_enabled(enabled: bool) -> bool {
+pub(crate) fn set_taskbar_auto_hide_enabled(enabled: bool) -> bool {
     let mut appbar = APPBARDATA {
         cbSize: size_of::<APPBARDATA>() as u32,
         ..Default::default()

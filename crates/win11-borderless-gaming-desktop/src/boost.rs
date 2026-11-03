@@ -116,15 +116,43 @@ pub(crate) fn suspend_others(
     Ok(frozen.len())
 }
 
-/// Asks every other app with a window to close, the way its close button
-/// would, so an app with unsaved work still asks first. Returns how many apps
-/// were asked. Frozen apps are thawed first, since a frozen app cannot answer.
+/// The apps `close_others` would ask to close, one per program, for a picker of
+/// the ones to keep open.
+pub(crate) fn closable_apps(
+    game_exe: Option<&Path>,
+    only: Option<Bounds>,
+) -> Vec<game::RunningApp> {
+    let mut apps: Vec<game::RunningApp> = Vec::new();
+    for (pid, hwnds) in others(game_exe, only) {
+        let Some(exe) = game::process_path(pid) else {
+            continue;
+        };
+        if !apps.iter().any(|app| game::same_path(&app.exe, &exe)) {
+            apps.push(game::RunningApp {
+                title: game::window_title(hwnds[0]),
+                exe,
+            });
+        }
+    }
+    apps.sort_by_cached_key(|app| app.title.to_lowercase());
+    apps
+}
+
+/// Asks every other app with a window, except the `keep` programs, to close, the
+/// way its close button would, so an app with unsaved work still asks first.
+/// Returns how many apps were asked. Frozen apps are thawed first, since a frozen
+/// app cannot answer.
 ///
 /// ponytail: a polite WM_CLOSE only; an app that hides to the tray or ignores
 /// it stays open. Add a force-kill after a wait if that matters.
-pub(crate) fn close_others(game_exe: Option<&Path>, only: Option<Bounds>) -> usize {
+pub(crate) fn close_others(
+    game_exe: Option<&Path>,
+    only: Option<Bounds>,
+    keep: &[String],
+) -> usize {
     resume_all();
-    let apps = others(game_exe, only);
+    let mut apps = others(game_exe, only);
+    apps.retain(|(pid, _)| !game::process_path(*pid).is_some_and(|path| is_kept(&path, keep)));
     for hwnd in apps.iter().flat_map(|(_, hwnds)| hwnds) {
         let _ = unsafe { PostMessageW(Some(*hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
     }
@@ -140,6 +168,12 @@ pub(crate) fn resume_all() {
         resume(&parse(&text));
     }
     let _ = fs::remove_file(path);
+}
+
+/// Whether `path` is one of the programs the user chose to keep open.
+pub(crate) fn is_kept(path: &Path, keep: &[String]) -> bool {
+    keep.iter()
+        .any(|kept| game::same_path(Path::new(kept), path))
 }
 
 fn is_protected(path: &Path, game_exe: Option<&Path>, windows_dir: &str) -> bool {
@@ -243,5 +277,16 @@ mod tests {
             Some(r"d:/games/elden/GAME.exe")
         ));
         assert!(!check(r"C:\Program Files\Notepad++\notepad++.exe", None));
+    }
+
+    #[test]
+    fn kept_apps_match_by_path_regardless_of_case_and_slashes() {
+        let keep = vec![r"C:\Program Files\Notepad++\notepad++.exe".to_owned()];
+        assert!(is_kept(
+            Path::new("c:/program files/notepad++/NOTEPAD++.exe"),
+            &keep
+        ));
+        assert!(!is_kept(Path::new(r"C:\Windows\notepad.exe"), &keep));
+        assert!(!is_kept(Path::new(r"C:\x\a.exe"), &[]));
     }
 }

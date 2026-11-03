@@ -74,7 +74,8 @@ covers.
 The window has two columns. The left one holds the game profile and Gaming Mode
 options. The right one holds **Other apps**, with two buttons that act on the
 spot, in either mode, without starting Gaming Mode or a game: **Freeze other
-apps** and **Quit other apps** (see [Freeze or quit other apps](#freeze-or-quit-other-apps)).
+apps** and **Quit other apps**, plus a **Keep open when quitting** list of the
+running apps to spare (see [Freeze or quit other apps](#freeze-or-quit-other-apps)).
 Below them are [Screen resolution](#screen-resolution) and **Application behavior**.
 
 Each game gets a profile: press **New** (or drop the game's `.exe` onto the
@@ -83,7 +84,8 @@ they are saved with the profile. A new profile's Gaming resolution starts at the
 monitor's maximum (native) resolution. To use a game that is already running, pick it
 from **Pick from open apps**. Next time, open the app, select the profile and
 press the mode button. If the game is not running it starts; if it is, its
-window is moved onto the chosen monitor; it is never launched a second time.
+window is moved onto the chosen monitor and brought in front of the black
+covers; it is never launched a second time.
 Profiles can be edited only in Desktop Mode, and a saved monitor that is
 unplugged falls back to the primary one. A game
 window is placed once; games running as administrator, and launcher stubs that
@@ -130,10 +132,11 @@ keeps the monitor's native mode and covers the rest in black. After checking
 
 The same controls give you a custom size, so a laptop that covers the bottom of
 an external monitor can be handled by choosing a shorter height at the top. The
-game window is placed inside the area, maximized windows are held inside it, and
-everything is put back in Desktop Mode, at exit, and at the next start after a
-crash. The black covers can sit over the taskbar, so keep it on auto-hide (the
-default) when you use an area.
+game window is placed inside the area, maximized windows are held inside it, the
+taskbar and the desktop work area move up with it (a taskbar on the bottom edge
+sits at the bottom of the area, and one on the top or a side follows that edge),
+and everything is put back in Desktop Mode, at exit, and at the next start after
+a crash. A taskbar you have set to float is left where it is.
 
 ### Screen resolution
 
@@ -157,8 +160,12 @@ maximum (native) resolution in the picker; nothing changes until you press
   *(changed)*
 - **Reset changed displays to native** puts the unsaved ones back at once, and
   **Reset unsaved displays to native on quit** (on by default) does the same when
-  the app closes or Gaming Mode starts. Turn it off and a kept mode stays until
-  you reset it.
+  the app closes. Turn it off and a kept mode stays until you reset it.
+- **Gaming Mode overrides these settings** (on by default) decides who wins when
+  Gaming Mode starts. On, the displays changed here go back to native and Gaming
+  Mode applies its own resolution and screen area. Off, a display you changed or
+  saved here keeps the resolution and screen area you set, and Gaming Mode leaves
+  that display's resolution alone (the game is placed inside your area).
 
 ### Window layout
 
@@ -182,6 +189,10 @@ Select your game's profile first so it is left alone.
 - **Quit other apps** asks each of them to close, as its own close button
   would. An app with unsaved work asks first, and one that hides in the tray may
   stay open. Quitting cannot be undone.
+- **Keep open when quitting** lists the apps that **Quit other apps** would close;
+  tick the ones to spare (press **Refresh** after opening something new). When
+  any are ticked the button reads **Quit all but kept**. The choice is saved, and
+  it only applies to quitting, not to freezing.
 
 With **Only affect the chosen monitor**, an app is touched only when every one
 of its windows is on that monitor; an app with a window elsewhere is left alone,
@@ -196,7 +207,7 @@ the moment of the press are affected, and other virtual desktops are ignored.
 |----------------|--------------------------------|-------------------------------|
 | **Resolution** | Captured Desktop resolution, or any one monitor changed on its own | Chosen Gaming resolution |
 | **Audio output** | Previous output restored     | Chosen Gaming output          |
-| **Taskbar**    | Original setting restored      | Auto-hide when selected       |
+| **Taskbar**    | Original setting restored      | Auto-hide when selected; **Show taskbar** reveals it for a while |
 | **Desktop**    | Icons and wallpaper restored   | Selected cleanup actions      |
 | **Primary display** | Original primary restored | Chosen monitor                |
 | **Other apps** | Running normally               | Frozen or quit by the buttons |
@@ -208,7 +219,9 @@ the moment of the press are affected, and other virtual desktops are ignored.
 - Left- or right-clicking the tray icon opens a menu: **Open**, every saved game
   (click one to select that profile and start Gaming Mode; they are disabled
   while Gaming Mode is on), the mode switch, **Activate without resolution**,
-  and **Quit**.
+  **Show taskbar** (Gaming Mode only: turns auto-hide off so you can use the
+  taskbar, and back on when pressed again or when Desktop Mode returns), and
+  **Quit**. The same **Show taskbar** button sits under the mode button.
 - Double-clicking the tray icon opens the app.
 - Only one instance runs; launching it again brings the existing window forward.
 

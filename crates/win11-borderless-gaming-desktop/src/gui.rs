@@ -290,6 +290,11 @@ struct Settings {
     startup_minimized: bool,
     // Puts every monitor the Screen resolution card changed back to native on quit.
     reset_resolution_on_quit: bool,
+    // On: Gaming Mode puts the card's displays back and applies its own
+    // resolution. Off: a display the card changed or saved keeps what the card set.
+    gaming_overrides_screen_resolution: bool,
+    // Programs (by exe path) that "Quit other apps" leaves open.
+    quit_keep: Vec<String>,
     window_transparency: u8,
     tray_close_notice_acknowledged: bool,
 }
@@ -321,6 +326,8 @@ impl Default for Settings {
             startup_at_login: false,
             startup_minimized: false,
             reset_resolution_on_quit: true,
+            gaming_overrides_screen_resolution: true,
+            quit_keep: Vec::new(),
             window_transparency: 0,
             tray_close_notice_acknowledged: false,
         }
@@ -549,6 +556,7 @@ enum TrayCommand {
     ActivateModeWithoutResolution,
     /// Select the saved game at this index and activate Gaming Mode with it.
     Profile(usize),
+    Taskbar,
     Quit,
 }
 
@@ -594,6 +602,7 @@ struct TrayMenuItems {
     profiles: Vec<MenuItem>,
     mode: MenuItem,
     mode_without_resolution: MenuItem,
+    taskbar: MenuItem,
 }
 
 #[derive(Clone, Copy)]
@@ -934,7 +943,10 @@ struct GuiApp {
     tray_profile_labels: Vec<String>,
     tray_mode_item: MenuItem,
     tray_mode_without_resolution_item: MenuItem,
+    tray_taskbar_item: MenuItem,
     tray_menu_state: ModeVisualState,
+    // Auto-hide was on and the Show taskbar button turned it off for now.
+    taskbar_access: bool,
     mode_transition: Option<ModeTransitionState>,
     activation_changes_resolution: bool,
     sound_player: sound::SoundPlayer,
@@ -959,6 +971,8 @@ struct GuiApp {
     // How many apps the Freeze button paused, and what the last app button did.
     frozen_apps: usize,
     apps_note: String,
+    // The apps the "Quit other apps except" list offered the last time it was refreshed.
+    quit_candidates: Vec<game::RunningApp>,
 }
 
 impl GuiApp {
@@ -1093,7 +1107,9 @@ impl GuiApp {
             tray_profile_labels,
             tray_mode_item: tray_menu_items.mode,
             tray_mode_without_resolution_item: tray_menu_items.mode_without_resolution,
+            tray_taskbar_item: tray_menu_items.taskbar,
             tray_menu_state: mode_state,
+            taskbar_access: false,
             mode_transition: None,
             activation_changes_resolution: true,
             sound_player: sound::SoundPlayer::default(),
@@ -1114,6 +1130,7 @@ impl GuiApp {
             window_layout: None,
             frozen_apps: 0,
             apps_note: String::new(),
+            quit_candidates: Vec::new(),
         };
         app.refresh_resolution_tool();
         app.draft_native();
@@ -1156,10 +1173,17 @@ impl GuiApp {
         self.apps_note.clear();
         self.pending_resolution = None;
         // Monitors the Screen resolution card changed go back first: Gaming Mode
-        // records the live resolution as the one to restore.
-        self.reset_resolution_tool();
+        // records the live resolution as the one to restore. When the card has
+        // priority they stay as the card set them.
+        if self.settings.gaming_overrides_screen_resolution {
+            self.reset_resolution_tool();
+        } else {
+            self.end_resolution_trial(true);
+        }
         let was_enabled = self.settings.gaming_mode_active;
         if was_enabled {
+            // Before the taskbar's original state is restored below.
+            self.end_taskbar_access();
             self.release_game();
             // Before the primary display and resolution go back: the area's
             // coordinates belong to the layout it was applied on.
@@ -1173,8 +1197,13 @@ impl GuiApp {
                 .clone()
                 .unwrap_or_else(|| self.settings.features.clone())
         } else {
-            let choices =
-                activation_choices(&self.settings.features, self.activation_changes_resolution);
+            let card_wins = self
+                .target_monitor()
+                .is_some_and(|monitor| self.card_area_for(&monitor).is_some());
+            let choices = activation_choices(
+                &self.settings.features,
+                self.activation_changes_resolution && !card_wins,
+            );
             self.activation_changes_resolution = true;
             let previous_pending_resolution = self.settings.pending_resolution;
             let previous_output_snapshot = self.settings.output_before_activation.clone();
@@ -1524,7 +1553,29 @@ impl GuiApp {
         self.tray_mode_item.set_text(label);
         self.tray_mode_item.set_enabled(enabled);
         self.tray_mode_without_resolution_item.set_enabled(desktop);
+        self.tray_taskbar_item
+            .set_enabled(matches!(state, ModeVisualState::Gaming));
         self.tray_menu_state = state;
+    }
+
+    /// Gaming Mode may auto-hide the taskbar; this brings it back for now (it
+    /// docks at the bottom of the screen area) and hides it again on a second press.
+    fn toggle_taskbar_access(&mut self) {
+        if self.taskbar_access {
+            self.end_taskbar_access();
+        } else if app::taskbar_auto_hide_enabled() {
+            app::set_taskbar_auto_hide_enabled(false);
+            self.taskbar_access = true;
+            self.tray_taskbar_item.set_text(taskbar_access_label(true));
+        }
+    }
+
+    /// Puts auto-hide back after a temporary Show taskbar. Idempotent.
+    fn end_taskbar_access(&mut self) {
+        if std::mem::take(&mut self.taskbar_access) {
+            app::set_taskbar_auto_hide_enabled(true);
+            self.tray_taskbar_item.set_text(taskbar_access_label(false));
+        }
     }
 
     fn target_monitor(&self) -> Option<display::Monitor> {
@@ -1648,8 +1699,17 @@ impl GuiApp {
             return;
         };
         // Fresh bounds: the resolution change may have moved or resized the monitor.
+        let features = self
+            .settings
+            .active_mode_features
+            .clone()
+            .unwrap_or_else(|| self.settings.features.clone());
         let bounds = self.target_monitor().map(|monitor| {
-            area_bounds(&self.settings.features, &monitor).unwrap_or(monitor.bounds)
+            self.card_area_for(&monitor)
+                .filter(area::ScreenArea::is_active)
+                .map(|card| card.bounds(monitor.bounds))
+                .or_else(|| area_bounds(&features, &monitor))
+                .unwrap_or(monitor.bounds)
         });
         let started = match game::start(Path::new(&exe), bounds) {
             Ok(started) => started,
@@ -1693,6 +1753,22 @@ impl GuiApp {
                 context.request_repaint();
             });
         }
+    }
+
+    /// What the Screen resolution card set on `monitor` (inactive for a plain driver
+    /// resolution), when it overrides Gaming Mode there.
+    fn card_area_for(&self, monitor: &display::Monitor) -> Option<area::ScreenArea> {
+        if self.settings.gaming_overrides_screen_resolution {
+            return None;
+        }
+        let tool = &self.resolution_tool;
+        tool.touched(&monitor.id)
+            .map(|entry| entry.area)
+            .or_else(|| {
+                tool.saved
+                    .contains(&monitor.id)
+                    .then(area::ScreenArea::default)
+            })
     }
 
     /// Ends the follow-up on the current game and gives an adopted window its frame back.
@@ -2239,6 +2315,7 @@ impl GuiApp {
         const GAP: f32 = 8.0;
         let size = Vec2::new((ui.available_width() - GAP) / 2.0, 36.0);
         let frozen = self.frozen_apps > 0;
+        let keeping = !self.settings.quit_keep.is_empty();
         let (mut freeze, mut quit) = (false, false);
         ui.add_enabled_ui(self.mode_transition.is_none(), |ui| {
             ui.horizontal(|ui| {
@@ -2255,33 +2332,42 @@ impl GuiApp {
                     .clicked();
                 quit = animated_text_button(
                     ui,
-                    "Quit other apps",
+                    if keeping {
+                        "Quit all but kept"
+                    } else {
+                        "Quit other apps"
+                    },
                     size,
                     AnimatedButtonTone::Secondary,
                     false,
                 )
                 .on_hover_text(
-                    "Asks every other app with a window to close, like its close button: an app with unsaved work asks first, and one that hides in the tray may stay open. Launchers, voice chat, capture and overlay tools, and the selected game are left alone.",
+                    "Asks every other app with a window to close, like its close button: an app with unsaved work asks first, and one that hides in the tray may stay open. Apps ticked under \"Keep open when quitting\", launchers, voice chat, capture and overlay tools, and the selected game are left alone.",
                 )
                 .clicked();
             });
         });
+        let refresh = self.show_quit_keep_list(ui);
         if !self.apps_note.is_empty() {
             ui.add_space(3.0);
             ui.label(RichText::new(&self.apps_note).size(12.0).color(TEXT_MUTED));
+        }
+        let game_exe = self.selected_game_exe();
+        let game_path = game_exe.as_deref().map(Path::new);
+        let only = self.settings.features.scope(self.target_monitor().as_ref());
+        if refresh {
+            self.quit_candidates = boost::closable_apps(game_path, only);
         }
         if !freeze && !quit {
             return;
         }
 
         self.errors.clear();
-        let game_exe = self.selected_game_exe();
-        let game_path = game_exe.as_deref().map(Path::new);
-        let only = self.settings.features.scope(self.target_monitor().as_ref());
         if quit {
-            let count = boost::close_others(game_path, only);
+            let count = boost::close_others(game_path, only, &self.settings.quit_keep);
             self.frozen_apps = 0;
             self.apps_note = format!("Asked {} to close.", app_count(count));
+            self.quit_candidates.clear();
         } else if frozen {
             boost::resume_all();
             self.frozen_apps = 0;
@@ -2295,6 +2381,50 @@ impl GuiApp {
                 Err(error) => self.errors.push(format!("Freeze: {error}")),
             }
         }
+    }
+
+    /// The apps Quit would close, each with a tick to keep it open instead.
+    /// Returns whether the list should be read again: on opening it and on Refresh.
+    fn show_quit_keep_list(&mut self, ui: &mut egui::Ui) -> bool {
+        let kept = self
+            .quit_candidates
+            .iter()
+            .filter(|app| boost::is_kept(&app.exe, &self.settings.quit_keep))
+            .count();
+        let title = if kept == 0 {
+            "Keep open when quitting".to_owned()
+        } else {
+            format!("Keep open when quitting ({kept})")
+        };
+        let mut refresh = false;
+        ui.add_space(4.0);
+        let response = egui::CollapsingHeader::new(RichText::new(title).size(13.0))
+            .id_salt("quit-keep-open")
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Ticked apps stay open when you press Quit.")
+                        .size(12.0)
+                        .color(TEXT_MUTED),
+                );
+                if self.quit_candidates.is_empty() {
+                    ui.label(RichText::new("No other apps are open.").size(12.0));
+                }
+                for app in &self.quit_candidates {
+                    let mut keep = boost::is_kept(&app.exe, &self.settings.quit_keep);
+                    if accent_checkbox(ui, &mut keep, &running_app_label(app)).changed() {
+                        let path = app.exe.to_string_lossy().into_owned();
+                        let keep_list = &mut self.settings.quit_keep;
+                        keep_list.retain(|kept| !game::same_path(Path::new(kept), &app.exe));
+                        if keep {
+                            keep_list.push(path);
+                        }
+                    }
+                }
+                if ui.small_button("Refresh").clicked() {
+                    refresh = true;
+                }
+            });
+        refresh || response.header_response.clicked()
     }
 
     /// A Desktop Mode way to change one display at a time, by a driver resolution
@@ -2311,6 +2441,7 @@ impl GuiApp {
         let applied = self.resolution_tool.applied_area();
         let mut picked = previous_id.clone();
         let mut quit_reset = self.settings.reset_resolution_on_quit;
+        let mut gaming_overrides = self.settings.gaming_overrides_screen_resolution;
         let (mut apply, mut reset, mut save, mut keep) = (false, false, false, None);
 
         card(ui, |ui| {
@@ -2550,10 +2681,13 @@ impl GuiApp {
                     });
                     ui.add_space(4.0);
                     accent_checkbox(ui, &mut quit_reset, "Reset unsaved displays to native on quit");
+                    accent_checkbox(ui, &mut gaming_overrides, "Gaming Mode overrides these settings")
+                        .on_hover_text("On: starting Gaming Mode puts the displays changed here back to native, then applies the Gaming resolution. Off: a display changed or saved here keeps its resolution and screen area, and Gaming Mode leaves its resolution alone.");
                 });
         });
 
         self.settings.reset_resolution_on_quit = quit_reset;
+        self.settings.gaming_overrides_screen_resolution = gaming_overrides;
         if picked != previous_id {
             self.end_resolution_trial(true);
             self.resolution_tool.monitor_id = picked;
@@ -2860,6 +2994,11 @@ impl eframe::App for GuiApp {
                         self.request_mode_toggle(context, now);
                     }
                 }
+                TrayCommand::Taskbar => {
+                    if self.settings.gaming_mode_active {
+                        self.toggle_taskbar_access();
+                    }
+                }
                 TrayCommand::Quit => {
                     self.quitting = true;
                     context.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -3009,6 +3148,19 @@ impl eframe::App for GuiApp {
             }))
             .show(ui, |ui| {
                 self.show_mode_button(ui, state);
+                if gaming_mode && (self.taskbar_access || app::taskbar_auto_hide_enabled()) {
+                    ui.add_space(6.0);
+                    let size = Vec2::new(ui.available_width(), 34.0);
+                    let label = taskbar_access_label(self.taskbar_access);
+                    if animated_text_button(ui, label, size, AnimatedButtonTone::Secondary, false)
+                        .on_hover_text(
+                            "Auto-hide keeps the taskbar out of the way in Gaming Mode. This shows it so you can reach the tray, clock and open apps, and hides it again when pressed once more or when Desktop Mode returns.",
+                        )
+                        .clicked()
+                    {
+                        self.toggle_taskbar_access();
+                    }
+                }
                 if !self.errors.is_empty() || self.pending_resolution.is_some() {
                     ui.add_space(9.0);
                     self.show_errors(ui, frame);
@@ -3059,6 +3211,7 @@ impl eframe::App for GuiApp {
         }
         boost::resume_all();
         area::release();
+        self.end_taskbar_access();
     }
 
     fn persist_egui_memory(&self) -> bool {
@@ -3187,6 +3340,14 @@ fn tray_profile_items(labels: &[String], enabled: bool) -> Vec<MenuItem> {
         .collect()
 }
 
+const fn taskbar_access_label(shown: bool) -> &'static str {
+    if shown {
+        "Hide taskbar again"
+    } else {
+        "Show taskbar"
+    }
+}
+
 fn tray_profile_index(id: &str) -> Option<usize> {
     id.strip_prefix(TRAY_PROFILE_ID_PREFIX)?.parse().ok()
 }
@@ -3211,6 +3372,11 @@ fn create_tray(
         matches!(mode_state, ModeVisualState::Desktop),
         None,
     );
+    let taskbar_item = MenuItem::new(
+        taskbar_access_label(false),
+        matches!(mode_state, ModeVisualState::Gaming),
+        None,
+    );
     let open_separator = PredefinedMenuItem::separator();
     let quit_separator = PredefinedMenuItem::separator();
     let quit_item = MenuItem::new("Quit", true, None);
@@ -3222,6 +3388,7 @@ fn create_tray(
     menu.append(&profile_separator)?;
     menu.append(&mode_item)?;
     menu.append(&mode_without_resolution_item)?;
+    menu.append(&taskbar_item)?;
     menu.append(&quit_separator)?;
     menu.append(&quit_item)?;
     unsafe {
@@ -3245,6 +3412,7 @@ fn create_tray(
     let open_id = open_item.id().clone();
     let mode_id = mode_item.id().clone();
     let mode_without_resolution_id = mode_without_resolution_item.id().clone();
+    let taskbar_id = taskbar_item.id().clone();
     let quit_id = quit_item.id().clone();
     let menu_sender = sender.clone();
     let menu_context = context.clone();
@@ -3255,6 +3423,8 @@ fn create_tray(
             Some(TrayCommand::ToggleMode)
         } else if event.id == mode_without_resolution_id {
             Some(TrayCommand::ActivateModeWithoutResolution)
+        } else if event.id == taskbar_id {
+            Some(TrayCommand::Taskbar)
         } else if event.id == quit_id {
             Some(TrayCommand::Quit)
         } else {
@@ -3288,6 +3458,7 @@ fn create_tray(
             profiles: profile_items,
             mode: mode_item,
             mode_without_resolution: mode_without_resolution_item,
+            taskbar: taskbar_item,
         },
         receiver,
     ))
@@ -4830,6 +5001,12 @@ mod tests {
     fn tray_default_action_opens_the_window() {
         assert_eq!(TRAY_OPEN_MENU_POSITION, 0);
         assert_eq!(tray_default_command(), TrayCommand::Open);
+    }
+
+    #[test]
+    fn taskbar_button_says_what_the_next_press_does() {
+        assert_eq!(taskbar_access_label(false), "Show taskbar");
+        assert_eq!(taskbar_access_label(true), "Hide taskbar again");
     }
 
     #[test]

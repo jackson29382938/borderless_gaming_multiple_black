@@ -1,6 +1,7 @@
 //! A software screen area. Display drivers cannot offset a lower resolution, so
-//! the monitor keeps its mode, everything outside the area is covered in black
-//! and maximized windows are held inside the area through the work area.
+//! the monitor keeps its mode, everything outside the area is covered in black,
+//! maximized windows are held inside the area through the work area and the
+//! monitor's taskbar is moved to the area's edge so it stays on the picture.
 
 use std::{
     fs, ptr,
@@ -18,10 +19,11 @@ use windows::{
         },
         System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
         UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-            IDC_ARROW, LoadCursorW, MSG, PostThreadMessageW, RegisterClassW, SPI_SETWORKAREA,
-            SPIF_SENDCHANGE, SystemParametersInfoW, WM_QUIT, WNDCLASSW, WS_EX_NOACTIVATE,
-            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW,
+            GetMessageW, GetWindowRect, IDC_ARROW, LoadCursorW, MSG, PostThreadMessageW,
+            RegisterClassW, SPI_SETWORKAREA, SPIF_SENDCHANGE, SWP_NOACTIVATE, SWP_NOZORDER,
+            SetTimer, SetWindowPos, SystemParametersInfoW, WM_QUIT, WM_TIMER, WNDCLASSW,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
         },
     },
     core::w,
@@ -30,6 +32,9 @@ use windows::{
 use crate::display::Bounds;
 
 const WORK_AREA_FILE: &str = "work-area.txt";
+const TASKBAR_FILE: &str = "taskbar.txt";
+/// How often the taskbar is checked; Explorer may move it back on its own.
+const FOLLOW_MS: u32 = 500;
 /// Keeps a dragged area from collapsing to nothing.
 pub(crate) const MIN_SIZE: u32 = 320;
 
@@ -183,6 +188,10 @@ struct Held {
 
 static HELD: Mutex<Vec<Held>> = Mutex::new(Vec::new());
 
+/// Taskbars moved into an area, as they were before. Also kept on disk so the
+/// next start can put them back after a crash.
+static MOVED_TASKBARS: Mutex<Vec<RECT>> = Mutex::new(Vec::new());
+
 fn held() -> std::sync::MutexGuard<'static, Vec<Held>> {
     HELD.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -197,7 +206,7 @@ pub(crate) fn apply(key: &str, monitor: Bounds, area: Bounds) -> Result<(), Stri
     }
 
     let (ready, ready_rx) = mpsc::channel();
-    let thread = thread::spawn(move || run_masks(&rects, &ready));
+    let thread = thread::spawn(move || run_masks(&rects, monitor, area, &ready));
     let thread_id = ready_rx
         .recv()
         .map_err(|_| "The screen-area covers could not start.".to_owned())??;
@@ -249,6 +258,7 @@ pub(crate) fn release() {
     for entry in entries {
         entry.masks.stop();
     }
+    restore_recorded_taskbars();
 
     let Some(path) = crate::gui::recovery_file(WORK_AREA_FILE) else {
         return;
@@ -278,7 +288,12 @@ unsafe extern "system" fn cover_proc(
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
-fn run_masks(rects: &[Bounds], ready: &mpsc::Sender<Result<u32, String>>) {
+fn run_masks(
+    rects: &[Bounds],
+    monitor: Bounds,
+    area: Bounds,
+    ready: &mpsc::Sender<Result<u32, String>>,
+) {
     let class = w!("BorderlessGamingAreaCover");
     // SAFETY: plain Win32 window creation on this thread, which owns the
     // windows and the message loop that serves them.
@@ -331,19 +346,213 @@ fn run_masks(rects: &[Bounds], ready: &mpsc::Sender<Result<u32, String>>) {
         }
 
         let _ = ready.send(Ok(GetCurrentThreadId()));
+        // The first check comes after `apply` has set the work area, which the
+        // taskbar then shrinks.
+        let mut follower = Follower {
+            monitor: rect_of(monitor),
+            area: rect_of(area),
+            original: None,
+        };
+        SetTimer(None, 0, FOLLOW_MS, None);
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
-            DispatchMessageW(&message);
+            if message.message == WM_TIMER {
+                follower.follow();
+            } else {
+                DispatchMessageW(&message);
+            }
         }
+        follower.restore();
         for window in windows {
             let _ = DestroyWindow(window);
         }
     }
 }
 
+/// Keeps one monitor's taskbar at the edge of the area, not of the monitor.
+struct Follower {
+    monitor: RECT,
+    area: RECT,
+    /// Where the taskbar was before it was moved.
+    original: Option<RECT>,
+}
+
+impl Follower {
+    fn follow(&mut self) {
+        let Some((window, current)) = taskbar_on(self.monitor) else {
+            return;
+        };
+        // An auto-hide taskbar animates itself; it stays where Explorer puts it.
+        let docked = if crate::app::taskbar_auto_hide_enabled() {
+            None
+        } else {
+            dock_in_area(self.original.unwrap_or(current), self.monitor, self.area)
+        };
+        match (docked, self.original) {
+            (Some((rect, work)), original) => {
+                if original.is_none() {
+                    // Written before the move so a crash can still put it back.
+                    self.original = Some(current);
+                    remember(current);
+                }
+                if rect != current {
+                    move_to(window, rect);
+                }
+                if original.is_none() || rect != current {
+                    let _ = set_work_area(work);
+                }
+            }
+            (None, Some(_)) => {
+                self.restore();
+                let _ = set_work_area(self.area);
+            }
+            (None, None) => {}
+        }
+    }
+
+    fn restore(&mut self) {
+        let Some(original) = self.original.take() else {
+            return;
+        };
+        if let Some((window, _)) = taskbar_on(self.monitor) {
+            move_to(window, original);
+        }
+        forget(original);
+    }
+}
+
+/// The taskbar sitting on this monitor, with its rectangle. The primary taskbar
+/// and the ones on other displays have different window classes, and Explorer
+/// can recreate them, so they are looked up again every time.
+fn taskbar_on(monitor: RECT) -> Option<(HWND, RECT)> {
+    [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")]
+        .into_iter()
+        .flat_map(|class| {
+            let mut after = None;
+            std::iter::from_fn(move || {
+                // SAFETY: plain window lookup by class name.
+                let window = unsafe { FindWindowExW(None, after, class, None) }.ok()?;
+                after = Some(window);
+                Some(window)
+            })
+        })
+        .find_map(|window| {
+            let mut rect = RECT::default();
+            // SAFETY: the pointer refers to a local that outlives the call.
+            unsafe { GetWindowRect(window, &mut rect) }.ok()?;
+            let (x, y) = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+            let inside = (monitor.left..monitor.right).contains(&x)
+                && (monitor.top..monitor.bottom).contains(&y);
+            inside.then_some((window, rect))
+        })
+}
+
+fn move_to(window: HWND, rect: RECT) {
+    // SAFETY: moves and resizes a window this process does not own; Windows
+    // validates the handle.
+    let _ = unsafe {
+        SetWindowPos(
+            window,
+            None,
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+}
+
+/// Where a taskbar that sits flush against an edge of `monitor` goes so it sits
+/// against the same edge of `area`, and the work area left once it is there.
+/// `None` when the taskbar floats free of the monitor's edges.
+fn dock_in_area(taskbar: RECT, monitor: RECT, area: RECT) -> Option<(RECT, RECT)> {
+    let (width, height) = (taskbar.right - taskbar.left, taskbar.bottom - taskbar.top);
+    let (mut docked, mut work) = (area, area);
+    if width >= height {
+        if taskbar.bottom == monitor.bottom {
+            docked.top = area.bottom - height;
+            work.bottom = docked.top;
+        } else if taskbar.top == monitor.top {
+            docked.bottom = area.top + height;
+            work.top = docked.bottom;
+        } else {
+            return None;
+        }
+    } else if taskbar.left == monitor.left {
+        docked.right = area.left + width;
+        work.left = docked.right;
+    } else if taskbar.right == monitor.right {
+        docked.left = area.right - width;
+        work.right = docked.left;
+    } else {
+        return None;
+    }
+    Some((docked, work))
+}
+
+fn moved_taskbars() -> std::sync::MutexGuard<'static, Vec<RECT>> {
+    MOVED_TASKBARS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn remember(original: RECT) {
+    let mut moved = moved_taskbars();
+    moved.push(original);
+    write_taskbar_record(&moved);
+}
+
+fn forget(original: RECT) {
+    let mut moved = moved_taskbars();
+    if let Some(index) = moved.iter().position(|&rect| rect == original) {
+        moved.remove(index);
+    }
+    write_taskbar_record(&moved);
+}
+
+/// Saves every moved taskbar on disk; an empty list removes the record.
+fn write_taskbar_record(moved: &[RECT]) {
+    let Some(path) = crate::gui::recovery_file(TASKBAR_FILE) else {
+        return;
+    };
+    if moved.is_empty() {
+        let _ = fs::remove_file(path);
+    } else {
+        let _ = fs::write(path, record_of(moved));
+    }
+}
+
+/// Puts back the taskbars a crashed run left at an area's edge. A record that no
+/// longer fits a monitor edge (the display changed since) is dropped.
+fn restore_recorded_taskbars() {
+    let Some(path) = crate::gui::recovery_file(TASKBAR_FILE) else {
+        return;
+    };
+    let Ok(text) = fs::read_to_string(&path) else {
+        return;
+    };
+    for original in parse_records(&text) {
+        let Some(info) = monitor_info_near(original) else {
+            continue;
+        };
+        if dock_in_area(original, info.rcMonitor, info.rcMonitor).is_some()
+            && let Some((window, _)) = taskbar_on(info.rcMonitor)
+        {
+            move_to(window, original);
+        }
+    }
+    moved_taskbars().clear();
+    let _ = fs::remove_file(path);
+}
+
 /// The work area of the monitor that holds `area`.
 fn work_area_near(area: Bounds) -> Option<RECT> {
-    let target = rect_of(area);
+    monitor_info_near(rect_of(area)).map(|info| info.rcWork)
+}
+
+/// The monitor that holds `target`, or the nearest one.
+fn monitor_info_near(target: RECT) -> Option<MONITORINFO> {
     // SAFETY: the pointers refer to locals that outlive the calls.
     unsafe {
         let monitor = MonitorFromRect(&target, MONITOR_DEFAULTTONEAREST);
@@ -353,7 +562,7 @@ fn work_area_near(area: Bounds) -> Option<RECT> {
         };
         GetMonitorInfoW(monitor, &mut info)
             .as_bool()
-            .then_some(info.rcWork)
+            .then_some(info)
     }
 }
 
@@ -490,6 +699,52 @@ mod tests {
 
         shown.select(Placement::Custom, MONITOR, (800, 600));
         assert_eq!((shown.width, shown.x, shown.y), (1600, 160, 0));
+    }
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn the_taskbar_moves_to_the_same_edge_of_the_area() {
+        let monitor = rect(0, 0, 3440, 1440);
+        let bottom = rect(0, 1392, 3440, 1440);
+
+        // A shorter area at the top: the taskbar sits at its bottom, work area above it.
+        let (docked, work) = dock_in_area(bottom, monitor, rect(0, 0, 3440, 1100)).unwrap();
+        assert_eq!((docked.top, docked.bottom), (1052, 1100));
+        assert_eq!((docked.left, docked.right), (0, 3440));
+        assert_eq!((work.top, work.bottom), (0, 1052));
+
+        // A narrower area: the taskbar shrinks to its width.
+        let (docked, _) = dock_in_area(bottom, monitor, rect(400, 100, 3040, 1340)).unwrap();
+        assert_eq!((docked.left, docked.right), (400, 3040));
+        assert_eq!((docked.top, docked.bottom), (1292, 1340));
+
+        // A taskbar at the top keeps its place at the top of the area.
+        let (docked, work) =
+            dock_in_area(rect(0, 0, 3440, 48), monitor, rect(0, 200, 3440, 1440)).unwrap();
+        assert_eq!((docked.top, docked.bottom, work.top), (200, 248, 248));
+
+        // Vertical ones keep their width on the left or right of the area.
+        let (docked, work) =
+            dock_in_area(rect(0, 0, 60, 1440), monitor, rect(100, 0, 3000, 1440)).unwrap();
+        assert_eq!((docked.left, docked.right, work.left), (100, 160, 160));
+        let (docked, work) =
+            dock_in_area(rect(3380, 0, 3440, 1440), monitor, rect(100, 0, 3000, 1440)).unwrap();
+        assert_eq!((docked.left, docked.right, work.right), (2940, 3000, 2940));
+    }
+
+    #[test]
+    fn a_floating_taskbar_is_left_alone() {
+        let monitor = rect(0, 0, 1920, 1080);
+        assert!(dock_in_area(rect(100, 900, 1800, 1000), monitor, monitor).is_none());
+        assert!(dock_in_area(rect(0, 1032, 1920, 1080), monitor, monitor).is_some());
     }
 
     #[test]

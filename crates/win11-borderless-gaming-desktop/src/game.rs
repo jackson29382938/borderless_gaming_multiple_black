@@ -24,14 +24,15 @@ use windows::{
             JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
         },
         System::Threading::{
-            GetCurrentProcessId, INFINITE, OpenProcess, PROCESS_NAME_WIN32,
-            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
-            WaitForSingleObject,
+            AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, INFINITE, OpenProcess,
+            PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            QueryFullProcessImageNameW, WaitForSingleObject,
         },
         UI::WindowsAndMessaging::{
-            EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetWindow, GetWindowLongPtrW,
-            GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindow,
-            IsWindowVisible, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER,
+            EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindow,
+            GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+            HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible,
+            SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
             SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
             WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
             WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
@@ -169,6 +170,9 @@ pub struct Started {
 pub fn start(exe: &Path, area: Option<Bounds>) -> Result<Started, String> {
     if let Some(window) = running_instance(exe) {
         let undo = area.map(|area| adopt(window.hwnd, area));
+        if undo.is_none() {
+            bring_to_front(window.hwnd);
+        }
         return Ok(Started {
             pid: window.pid,
             adopted: true,
@@ -417,6 +421,7 @@ fn place_window(pid: u32, bounds: Bounds) {
         if found.is_some() && found == previous {
             if let Some(hwnd) = found {
                 make_borderless(hwnd, bounds);
+                bring_to_front(hwnd);
             }
             return;
         }
@@ -445,8 +450,32 @@ fn adopt(hwnd: HWND, bounds: Bounds) -> Undo {
         let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
     }
     make_borderless(hwnd, bounds);
-    let _ = unsafe { SetForegroundWindow(hwnd) };
+    bring_to_front(hwnd);
     undo
+}
+
+/// Puts a window above every other normal window and gives it the foreground.
+/// Windows only lets the foreground thread do that, so this borrows its input
+/// queue for the call.
+fn bring_to_front(hwnd: HWND) {
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        // Topmost then back lifts it past windows that were raised later, and
+        // leaves the screen-area covers and the taskbar ordered as they were.
+        let keep = SWP_NOMOVE | SWP_NOSIZE;
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, keep | SWP_SHOWWINDOW);
+        let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, keep);
+        let ours = GetCurrentThreadId();
+        let theirs = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        let attached =
+            theirs != 0 && theirs != ours && AttachThreadInput(ours, theirs, true).as_bool();
+        let _ = SetForegroundWindow(hwnd);
+        if attached {
+            let _ = AttachThreadInput(ours, theirs, false);
+        }
+    }
 }
 
 fn make_borderless(hwnd: HWND, bounds: Bounds) {
