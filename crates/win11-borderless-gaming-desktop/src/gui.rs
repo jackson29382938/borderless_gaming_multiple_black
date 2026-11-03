@@ -60,16 +60,22 @@ const FIXED_SIZE_SETTLE_PASSES: u8 = 20;
 const RESOLUTION_TRIAL: Duration = Duration::from_secs(15);
 // Names Gaming Mode's screen-area covers; the Screen resolution card uses one per monitor.
 const GAMING_AREA_KEY: &str = "gaming";
-const WINDOW_WIDTH: f32 = 520.0;
+// Two columns of 440 under the mode button: the 24 side margins, the columns and
+// the 10 default gap between them.
+const WINDOW_WIDTH: f32 = 938.0;
 const MAIN_BOTTOM_INSET: i8 = 12;
-// The rendered default layout (823 of content before the collapsed Screen
-// resolution card, which adds its 65 plus two 8 gaps and a 9 space, 913 in
-// all, with Application behavior collapsed) plus the 32 top margin,
-// `MAIN_BOTTOM_INSET` and a pixel for the last card's border. Taller layouts,
-// like the custom screen-area editor, scroll.
-const WINDOW_HEIGHT: f32 = 958.0;
+// The 32 top margin, the mode button and its gaps, the taller column (the
+// profile and game options, or the other-apps, Screen resolution and
+// Application behavior cards, about 690), `MAIN_BOTTOM_INSET` and a pixel for
+// the last card's border. Each column scrolls on its own when it runs taller,
+// like the custom screen-area editor.
+const WINDOW_HEIGHT: f32 = 820.0;
 const TRANSPARENCY_CONTROL_HEIGHT: f32 = 66.0;
 const TRAY_OPEN_MENU_POSITION: u32 = 0;
+// The tray menu is Open, a separator, then the saved games.
+const TRAY_PROFILE_MENU_POSITION: usize = 2;
+const TRAY_PROFILE_ID_PREFIX: &str = "profile:";
+const TRAY_NO_PROFILES_ID: &str = "no-profiles";
 const WINDOW_SIZE: [f32; 2] = [WINDOW_WIDTH, WINDOW_HEIGHT];
 
 const BACKGROUND: Color32 = Color32::from_rgb(12, 15, 22);
@@ -541,6 +547,8 @@ enum TrayCommand {
     Open,
     ToggleMode,
     ActivateModeWithoutResolution,
+    /// Select the saved game at this index and activate Gaming Mode with it.
+    Profile(usize),
     Quit,
 }
 
@@ -582,6 +590,8 @@ enum TrayIconState {
 }
 
 struct TrayMenuItems {
+    menu: Menu,
+    profiles: Vec<MenuItem>,
     mode: MenuItem,
     mode_without_resolution: MenuItem,
 }
@@ -617,6 +627,9 @@ struct ResolutionTool {
     /// The edited monitor's area. Inactive means a plain driver resolution change.
     area: area::ScreenArea,
     touched: Vec<Touched>,
+    /// Monitors whose kept resolution was saved: Windows keeps it, so they are
+    /// no longer in `touched` and are not reset on quit.
+    saved: Vec<String>,
     trial: Option<ResolutionTrial>,
 }
 
@@ -693,6 +706,25 @@ impl ResolutionTool {
     /// Whether any changed monitor holds covers the app window must stay above.
     fn holds_covers(&self) -> bool {
         self.touched.iter().any(|entry| entry.area.is_active())
+    }
+
+    /// Whether Save has anything to make permanent: a driver change, kept or on trial.
+    fn has_saveable(&self) -> bool {
+        self.touched.iter().any(|entry| !entry.area.is_active())
+    }
+
+    /// Stops tracking the driver changes, so quitting and Reset leave them in
+    /// place. Black covers only exist while the app runs, so they stay tracked.
+    fn save(&mut self) {
+        let (kept, saved): (Vec<_>, Vec<_>) = std::mem::take(&mut self.touched)
+            .into_iter()
+            .partition(|entry| entry.area.is_active());
+        self.touched = kept;
+        for entry in saved {
+            if !self.saved.contains(&entry.id) {
+                self.saved.push(entry.id);
+            }
+        }
     }
 }
 
@@ -781,7 +813,8 @@ impl DisplayPicker {
         self.available_resolutions = resolutions.clone();
         self.native = native;
         initialize_profile(&mut settings.desktop_resolution, default);
-        initialize_profile(&mut settings.gaming_resolution, default);
+        // A new profile aims for the monitor's maximum, which is its native mode.
+        initialize_profile(&mut settings.gaming_resolution, native.unwrap_or(default));
         // Desktop resolution is a hidden first-start restore point. Keep it
         // intact across temporary monitor, dock, and Remote Desktop changes.
         replace_disallowed_profile(&mut settings.gaming_resolution, default, native);
@@ -895,6 +928,10 @@ struct GuiApp {
     tray_commands: Receiver<TrayCommand>,
     tray_icon: TrayIcon,
     tray_icon_state: TrayIconState,
+    tray_menu: Menu,
+    // One entry per saved game, kept so the menu is rebuilt only when they change.
+    tray_profile_items: Vec<MenuItem>,
+    tray_profile_labels: Vec<String>,
     tray_mode_item: MenuItem,
     tray_mode_without_resolution_item: MenuItem,
     tray_menu_state: ModeVisualState,
@@ -1023,8 +1060,13 @@ impl GuiApp {
         } else {
             TrayIconState::Desktop
         };
-        let (tray_icon, tray_menu_items, tray_commands) =
-            create_tray(&creation_context.egui_ctx, tray_icon_state, mode_state)?;
+        let tray_profile_labels = tray_profile_labels(&settings.profiles);
+        let (tray_icon, tray_menu_items, tray_commands) = create_tray(
+            &creation_context.egui_ctx,
+            tray_icon_state,
+            mode_state,
+            &tray_profile_labels,
+        )?;
 
         if start_minimized {
             hide_to_tray(&creation_context.egui_ctx);
@@ -1046,6 +1088,9 @@ impl GuiApp {
             tray_commands,
             tray_icon,
             tray_icon_state,
+            tray_menu: tray_menu_items.menu,
+            tray_profile_items: tray_menu_items.profiles,
+            tray_profile_labels,
             tray_mode_item: tray_menu_items.mode,
             tray_mode_without_resolution_item: tray_menu_items.mode_without_resolution,
             tray_menu_state: mode_state,
@@ -1071,6 +1116,7 @@ impl GuiApp {
             apps_note: String::new(),
         };
         app.refresh_resolution_tool();
+        app.draft_native();
         Ok(app)
     }
 
@@ -1449,15 +1495,35 @@ impl GuiApp {
     }
 
     fn sync_tray_menu(&mut self, state: ModeVisualState) {
-        if state == self.tray_menu_state {
+        let desktop = matches!(state, ModeVisualState::Desktop);
+        let labels = tray_profile_labels(&self.settings.profiles);
+        let rebuilt = labels != self.tray_profile_labels;
+        if rebuilt {
+            for item in self.tray_profile_items.drain(..) {
+                let _ = self.tray_menu.remove(&item);
+            }
+            self.tray_profile_items = tray_profile_items(&labels, desktop);
+            for (offset, item) in self.tray_profile_items.iter().enumerate() {
+                let _ = self
+                    .tray_menu
+                    .insert(item, TRAY_PROFILE_MENU_POSITION + offset);
+            }
+            self.tray_profile_labels = labels;
+        }
+        if !rebuilt && state == self.tray_menu_state {
             return;
         }
 
+        // Saved games can only be started from Desktop Mode; the placeholder never is.
+        if !self.tray_profile_labels.is_empty() {
+            for item in &self.tray_profile_items {
+                item.set_enabled(desktop);
+            }
+        }
         let (label, enabled) = tray_mode_menu_presentation(state);
         self.tray_mode_item.set_text(label);
         self.tray_mode_item.set_enabled(enabled);
-        self.tray_mode_without_resolution_item
-            .set_enabled(matches!(state, ModeVisualState::Desktop));
+        self.tray_mode_without_resolution_item.set_enabled(desktop);
         self.tray_menu_state = state;
     }
 
@@ -1676,6 +1742,25 @@ impl GuiApp {
         }
     }
 
+    /// Starts the draft at the edited monitor's maximum, its native mode. Nothing
+    /// changes until Apply, so the app never touches a display by itself.
+    fn draft_native(&mut self) {
+        let monitor = self.tool_monitor();
+        let device = monitor.as_ref().map(|monitor| monitor.device.as_str());
+        if let Some(native) = self.resolution_tool.native
+            && !self.resolution_tool.area.is_active()
+        {
+            self.resolution_tool.select(device, native);
+        }
+    }
+
+    /// Save keeps the driver changes for good: a pending one counts as kept, and
+    /// the displays stop being reset on quit or by Reset.
+    fn save_resolution_tool(&mut self) {
+        self.end_resolution_trial(true);
+        self.resolution_tool.save();
+    }
+
     /// Applies the card's draft to the edited monitor only, then waits for Keep.
     fn apply_resolution_tool(&mut self, context: &egui::Context) {
         let Some(monitor) = self.tool_monitor() else {
@@ -1694,6 +1779,7 @@ impl GuiApp {
         };
         let tool = &mut self.resolution_tool;
         let before = tool.touched(&monitor.id).cloned();
+        tool.saved.retain(|id| *id != monitor.id);
         let area = tool.area;
         // Recorded first, so a failure below still has the state to roll back to.
         tool.upsert(Touched {
@@ -2048,9 +2134,6 @@ impl GuiApp {
                 );
             });
 
-            ui.add_space(6.0);
-            self.show_other_app_buttons(ui);
-
             if gaming_mode && self.restore_actions_failed {
                 ui.add_space(3.0);
                 ui.label(
@@ -2137,6 +2220,19 @@ impl GuiApp {
         }
     }
 
+    fn show_other_apps(&mut self, ui: &mut egui::Ui) {
+        card(ui, |ui| {
+            ui.label(RichText::new("Other apps").size(15.0).strong());
+            ui.label(
+                RichText::new("Acts right away, in either mode.")
+                    .size(12.5)
+                    .color(TEXT_MUTED),
+            );
+            ui.add_space(2.0);
+            self.show_other_app_buttons(ui);
+        });
+    }
+
     /// Freeze or quit the other open apps the moment a button is pressed, in
     /// either mode; no game has to be started.
     fn show_other_app_buttons(&mut self, ui: &mut egui::Ui) {
@@ -2215,11 +2311,11 @@ impl GuiApp {
         let applied = self.resolution_tool.applied_area();
         let mut picked = previous_id.clone();
         let mut quit_reset = self.settings.reset_resolution_on_quit;
-        let (mut apply, mut reset, mut keep) = (false, false, None);
+        let (mut apply, mut reset, mut save, mut keep) = (false, false, false, None);
 
         card(ui, |ui| {
             egui::CollapsingHeader::new(RichText::new("Screen resolution").size(15.0).strong())
-                .default_open(false)
+                .default_open(true)
                 .show(ui, |ui| {
                     ui.add_space(4.0);
                     let tool = &mut self.resolution_tool;
@@ -2235,7 +2331,12 @@ impl GuiApp {
                     let status = match (gaming_mode, tool.current) {
                         (true, _) => "Gaming Mode owns the displays. Restore Desktop Mode to change them here.".to_owned(),
                         (false, Some(current)) => format!(
-                            "Now {current} on this display. Every other display stays as it is."
+                            "Now {current} on this display{}. Every other display stays as it is.",
+                            if previous_id.as_ref().is_some_and(|id| tool.saved.contains(id)) {
+                                ", saved"
+                            } else {
+                                ""
+                            }
                         ),
                         (false, None) => "This display's resolution is unavailable.".to_owned(),
                     };
@@ -2260,6 +2361,8 @@ impl GuiApp {
                                     for monitor in &monitors {
                                         let label = if tool.touched(&monitor.id).is_some() {
                                             format!("{}  (changed)", monitor.label)
+                                        } else if tool.saved.contains(&monitor.id) {
+                                            format!("{}  (saved)", monitor.label)
                                         } else {
                                             monitor.label.clone()
                                         };
@@ -2415,25 +2518,38 @@ impl GuiApp {
                         );
                     }
 
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
                     let label = match changed {
                         0 => "Reset to native".to_owned(),
-                        1 => "Reset 1 changed display to native".to_owned(),
-                        count => format!("Reset {count} changed displays to native"),
+                        count => format!("Reset {count} to native"),
                     };
-                    ui.add_enabled_ui(editable && changed > 0, |ui| {
-                        reset = animated_text_button(
-                            ui,
-                            &label,
-                            Vec2::new(ui.available_width(), 36.0),
-                            AnimatedButtonTone::Secondary,
-                            false,
-                        )
-                        .on_hover_text("Puts every display changed here back to its native resolution and takes its black covers off.")
-                        .clicked();
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = GAP;
+                        ui.add_enabled_ui(editable && tool.has_saveable(), |ui| {
+                            save = animated_text_button(
+                                ui,
+                                "Save",
+                                button,
+                                AnimatedButtonTone::Secondary,
+                                false,
+                            )
+                            .on_hover_text("Keeps the resolution changes made here after the app closes. Black screen areas cannot be saved; they end when the app quits.")
+                            .clicked();
+                        });
+                        ui.add_enabled_ui(editable && changed > 0, |ui| {
+                            reset = animated_text_button(
+                                ui,
+                                &label,
+                                button,
+                                AnimatedButtonTone::Secondary,
+                                false,
+                            )
+                            .on_hover_text("Puts every display changed here (and not saved) back to its native resolution and takes its black covers off.")
+                            .clicked();
+                        });
                     });
                     ui.add_space(4.0);
-                    accent_checkbox(ui, &mut quit_reset, "Reset displays to native on quit");
+                    accent_checkbox(ui, &mut quit_reset, "Reset unsaved displays to native on quit");
                 });
         });
 
@@ -2443,6 +2559,7 @@ impl GuiApp {
             self.resolution_tool.monitor_id = picked;
             self.refresh_resolution_tool();
             self.resolution_tool.load_area();
+            self.draft_native();
         } else if let Some(resolution) = self.resolution_tool.resolution
             && self.resolution_tool.resolution != previous
         {
@@ -2450,6 +2567,9 @@ impl GuiApp {
         }
         if apply {
             self.apply_resolution_tool(ui.ctx());
+        }
+        if save {
+            self.save_resolution_tool();
         }
         if reset {
             self.errors.clear();
@@ -2729,6 +2849,17 @@ impl eframe::App for GuiApp {
                 TrayCommand::ActivateModeWithoutResolution => {
                     self.request_mode_toggle_with_resolution(context, now, false);
                 }
+                TrayCommand::Profile(index) => {
+                    // The menu item is only enabled in Desktop Mode, but a click can
+                    // outlive a mode change or a deleted profile.
+                    if !self.settings.gaming_mode_active
+                        && self.mode_transition.is_none()
+                        && index < self.settings.profiles.len()
+                    {
+                        self.select_profile(Some(index), frame);
+                        self.request_mode_toggle(context, now);
+                    }
+                }
                 TrayCommand::Quit => {
                     self.quitting = true;
                     context.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2877,34 +3008,31 @@ impl eframe::App for GuiApp {
                 bottom: MAIN_BOTTOM_INSET,
             }))
             .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("main-controls")
-                    .max_height(ui.available_height())
-                    .auto_shrink([false, false])
-                    // A minimized native window can briefly report a zero-sized
-                    // viewport and make egui animate a stale scrollbar on restore.
-                    // Keep scrolling available for small screens without showing
-                    // that transient outer-page bar.
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        self.show_mode_button(ui, state);
-                        if !self.errors.is_empty() || self.pending_resolution.is_some() {
-                            ui.add_space(9.0);
-                            self.show_errors(ui, frame);
-                        }
-                        ui.add_space(9.0);
+                self.show_mode_button(ui, state);
+                if !self.errors.is_empty() || self.pending_resolution.is_some() {
+                    ui.add_space(9.0);
+                    self.show_errors(ui, frame);
+                }
+                ui.add_space(9.0);
+                let height = ui.available_height();
+                // The game on the left; the tools that work in either mode on the right.
+                ui.columns_const(|[left, right]| {
+                    main_column(left, "main-game", height, |ui| {
                         self.show_profile(ui, gaming_mode, frame);
                         ui.add_space(9.0);
                         self.show_gaming_options(ui, gaming_mode, frame);
                         if !gaming_mode {
                             self.sync_selected_profile();
                         }
+                    });
+                    main_column(right, "main-tools", height, |ui| {
+                        self.show_other_apps(ui);
                         ui.add_space(9.0);
                         self.show_resolution_tool(ui, gaming_mode);
                         ui.add_space(9.0);
                         self.show_application_behavior(ui);
                     });
+                });
             });
 
         if window_close_button(ui.ctx()) {
@@ -3026,13 +3154,56 @@ fn configure_style(context: &egui::Context) {
     });
 }
 
+/// One tray menu label per saved game; `&` is doubled so it is not read as an accelerator.
+fn tray_profile_labels(profiles: &[GameProfile]) -> Vec<String> {
+    profiles
+        .iter()
+        .enumerate()
+        .map(|(index, profile)| profile_label(profile, index).replace('&', "&&"))
+        .collect()
+}
+
+/// The tray's saved-game entries; clicking one starts Gaming Mode for it.
+fn tray_profile_items(labels: &[String], enabled: bool) -> Vec<MenuItem> {
+    if labels.is_empty() {
+        return vec![MenuItem::with_id(
+            TRAY_NO_PROFILES_ID,
+            "No saved games yet",
+            false,
+            None,
+        )];
+    }
+    labels
+        .iter()
+        .enumerate()
+        .map(|(index, label)| {
+            MenuItem::with_id(
+                format!("{TRAY_PROFILE_ID_PREFIX}{index}"),
+                label,
+                enabled,
+                None,
+            )
+        })
+        .collect()
+}
+
+fn tray_profile_index(id: &str) -> Option<usize> {
+    id.strip_prefix(TRAY_PROFILE_ID_PREFIX)?.parse().ok()
+}
+
 fn create_tray(
     context: &egui::Context,
     icon_state: TrayIconState,
     mode_state: ModeVisualState,
+    profile_labels: &[String],
 ) -> Result<(TrayIcon, TrayMenuItems, Receiver<TrayCommand>), Box<dyn Error + Send + Sync>> {
     let menu = Menu::new();
     let open_item = MenuItem::new("Open", true, None);
+    let profile_items = tray_profile_items(
+        profile_labels,
+        matches!(mode_state, ModeVisualState::Desktop),
+    );
+    let profile_separator = PredefinedMenuItem::separator();
     let (mode_label, mode_enabled) = tray_mode_menu_presentation(mode_state);
     let mode_item = MenuItem::new(mode_label, mode_enabled, None);
     let mode_without_resolution_item = MenuItem::new(
@@ -3045,6 +3216,10 @@ fn create_tray(
     let quit_item = MenuItem::new("Quit", true, None);
     menu.append(&open_item)?;
     menu.append(&open_separator)?;
+    for item in &profile_items {
+        menu.append(item)?;
+    }
+    menu.append(&profile_separator)?;
     menu.append(&mode_item)?;
     menu.append(&mode_without_resolution_item)?;
     menu.append(&quit_separator)?;
@@ -3060,8 +3235,8 @@ fn create_tray(
     let tray_icon = TrayIconBuilder::new()
         .with_tooltip(APP_TITLE)
         .with_icon(tray_status_icon(icon_state)?)
-        .with_menu(Box::new(menu))
-        .with_menu_on_left_click(false)
+        .with_menu(Box::new(menu.clone()))
+        .with_menu_on_left_click(true)
         .with_menu_on_right_click(true)
         .build()?;
 
@@ -3083,7 +3258,7 @@ fn create_tray(
         } else if event.id == quit_id {
             Some(TrayCommand::Quit)
         } else {
-            None
+            tray_profile_index(&event.id.0).map(TrayCommand::Profile)
         };
 
         if let Some(command) = command {
@@ -3109,6 +3284,8 @@ fn create_tray(
     Ok((
         tray_icon,
         TrayMenuItems {
+            menu,
+            profiles: profile_items,
             mode: mode_item,
             mode_without_resolution: mode_without_resolution_item,
         },
@@ -3503,6 +3680,22 @@ fn change_mode(
         )),
         Err(error) => Err(format!("Could not apply {target}: {error}")),
     }
+}
+
+fn main_column(ui: &mut egui::Ui, id: &str, height: f32, add_contents: impl FnOnce(&mut egui::Ui)) {
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .max_height(height)
+        .auto_shrink([false, false])
+        // A minimized native window can briefly report a zero-sized
+        // viewport and make egui animate a stale scrollbar on restore.
+        // Keep scrolling available for small screens without showing
+        // that transient outer-page bar.
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui);
+        });
 }
 
 fn card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
@@ -4115,6 +4308,81 @@ mod tests {
     }
 
     #[test]
+    fn saving_keeps_driver_changes_and_still_resets_covers() {
+        let mode = display::Mode {
+            resolution: Resolution::new(1920, 1080),
+            refresh: 60,
+        };
+        let cover = area::ScreenArea {
+            placement: area::Placement::Top,
+            width: 1280,
+            height: 720,
+            ..area::ScreenArea::default()
+        };
+        let touched = |id: &str, area| Touched {
+            id: id.to_owned(),
+            device: format!(r"\\.\{id}"),
+            original: mode,
+            area,
+        };
+        let mut tool = ResolutionTool::default();
+        assert!(!tool.has_saveable());
+
+        tool.upsert(touched("a", area::ScreenArea::default()));
+        tool.upsert(touched("b", cover));
+        assert!(tool.has_saveable());
+
+        tool.save();
+        // The driver change is permanent; the cover only lives while the app runs.
+        assert_eq!(tool.saved, ["a"]);
+        assert_eq!(tool.touched.len(), 1);
+        assert_eq!(tool.touched[0].id, "b");
+        assert!(tool.holds_covers());
+        assert!(!tool.has_saveable());
+
+        // A second change to the same monitor is saved without listing it twice.
+        tool.upsert(touched("a", area::ScreenArea::default()));
+        tool.save();
+        assert_eq!(tool.saved, ["a"]);
+    }
+
+    #[test]
+    fn tray_lists_each_saved_game_and_maps_clicks_back_to_it() {
+        let profile = |exe: &str| GameProfile {
+            exe: exe.to_owned(),
+            ..GameProfile::default()
+        };
+        let profiles = [
+            profile(r"C:\Games\Elden Ring\eldenring.exe"),
+            profile(r"D:\Tom & Jerry.exe"),
+            profile(""),
+        ];
+        // `&` would start a menu accelerator, so it is doubled.
+        assert_eq!(
+            tray_profile_labels(&profiles),
+            ["eldenring", "Tom && Jerry", "Profile 3"]
+        );
+
+        assert_eq!(tray_profile_index("profile:0"), Some(0));
+        assert_eq!(tray_profile_index("profile:12"), Some(12));
+        assert_eq!(tray_profile_index(TRAY_NO_PROFILES_ID), None);
+        assert_eq!(tray_profile_index("profile:x"), None);
+        assert_eq!(tray_profile_index("quit"), None);
+    }
+
+    #[test]
+    fn a_new_profile_starts_at_the_maximum_resolution_but_a_saved_one_is_kept() {
+        let native = Resolution::new(3440, 1440);
+        let mut fresh = None;
+        initialize_profile(&mut fresh, native);
+        assert_eq!(fresh, Some(native));
+
+        let mut saved = Some(Resolution::new(1920, 1080));
+        initialize_profile(&mut saved, native);
+        assert_eq!(saved, Some(Resolution::new(1920, 1080)));
+    }
+
+    #[test]
     fn mode_transition_waits_for_the_button_click_animation() {
         let clicked_at = 10.0;
 
@@ -4664,8 +4932,10 @@ mod tests {
     }
 
     #[test]
-    fn fixed_window_height_preserves_the_measured_outer_inset() {
-        assert_eq!(WINDOW_SIZE, [520.0, 958.0]);
+    fn fixed_window_width_holds_two_columns_between_the_side_margins() {
+        assert_eq!(WINDOW_SIZE, [938.0, 820.0]);
+        // 24 side margins and the 10 default gap leave two columns of 440.
+        assert_eq!((WINDOW_WIDTH - 2.0 * 24.0 - 10.0) / 2.0, 440.0);
     }
 
     #[test]
@@ -4730,13 +5000,15 @@ mod tests {
             (rect.rect, card_shape.clip_rect.bottom())
         }
 
-        // Where the default layout (measured from the running app) ends. The
-        // probe run, with no spacer, shows the item spacing before the card.
-        const DEFAULT_CONTENT_HEIGHT: f32 = 913.0;
+        // A column that runs exactly as tall as the window allows: the 32 top
+        // margin, then content, the bottom inset and a pixel for the border.
+        // The probe run, with no spacer, shows the item spacing before the card.
         let top_margin = 32.0;
+        let fitting_content_height =
+            WINDOW_HEIGHT - top_margin - f32::from(MAIN_BOTTOM_INSET) - 1.0;
         let (probe, _) = final_card(0.0);
         let gap = probe.top() - top_margin;
-        let (card_rect, clip_bottom) = final_card(DEFAULT_CONTENT_HEIGHT - probe.height() - gap);
+        let (card_rect, clip_bottom) = final_card(fitting_content_height - probe.height() - gap);
 
         assert!(
             card_rect.bottom() + 1.0 <= clip_bottom,

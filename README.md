@@ -71,13 +71,16 @@ and no game is required. With no game selected it still applies every checked
 action, so you can, for example, only shorten a monitor that a laptop partly
 covers.
 
-Two buttons under the checkboxes act on the spot, in either mode, without
-starting Gaming Mode or a game: **Freeze other apps** and **Quit other apps**
-(see [Freeze or quit other apps](#freeze-or-quit-other-apps)).
+The window has two columns. The left one holds the game profile and Gaming Mode
+options. The right one holds **Other apps**, with two buttons that act on the
+spot, in either mode, without starting Gaming Mode or a game: **Freeze other
+apps** and **Quit other apps** (see [Freeze or quit other apps](#freeze-or-quit-other-apps)).
+Below them are [Screen resolution](#screen-resolution) and **Application behavior**.
 
 Each game gets a profile: press **New** (or drop the game's `.exe` onto the
 window), choose its monitor, resolution, audio output and cleanup options, and
-they are saved with the profile. To use a game that is already running, pick it
+they are saved with the profile. A new profile's Gaming resolution starts at the
+monitor's maximum (native) resolution. To use a game that is already running, pick it
 from **Pick from open apps**. Next time, open the app, select the profile and
 press the mode button. If the game is not running it starts; if it is, its
 window is moved onto the chosen monitor; it is never launched a second time.
@@ -110,8 +113,8 @@ reversible desktop settings, and your windows.
 To change a monitor's resolution without any of this, use [Screen resolution](#screen-resolution).
 
 Your loadout is saved automatically. **Application behavior** is a collapsed
-section at the bottom; open it for sounds, start-at-login behavior, minimized
-login launches, and window transparency.
+section at the bottom of the right column; open it for sounds, start-at-login
+behavior, minimized login launches, and window transparency.
 
 ### Screen area
 
@@ -134,9 +137,11 @@ default) when you use an area.
 
 ### Screen resolution
 
-The **Screen resolution** section (collapsed, in Desktop Mode only) changes
-monitors on their own: no game and no other monitor is touched. It has its own
-display picker, separate from the profile's.
+The **Screen resolution** section (open by default, in Desktop Mode only)
+changes monitors on their own: no game and no other monitor is touched. It has
+its own display picker, separate from the profile's. Each display starts at its
+maximum (native) resolution in the picker; nothing changes until you press
+**Apply**, and the app never changes a display just by being opened.
 
 - Pick a display, then a resolution and refresh rate, or press **Native** for the
   monitor's own resolution, then press **Apply**
@@ -144,12 +149,16 @@ display picker, separate from the profile's.
   exact custom size and place
 - A 15 second **Keep** / **Revert** prompt follows, so a mode your screen cannot
   show never strands you; if you do nothing, it reverts
+- Press **Save** to make the kept resolutions permanent: they are no longer
+  tracked, so **Reset** and quitting leave them as they are, and the display is
+  marked *(saved)*. Black screen-area covers only exist while the app runs, so
+  they cannot be saved and always go away when it quits.
 - Change one display, then pick the next from the list; changed ones are marked
   *(changed)*
-- **Reset changed displays to native** puts them all back at once, and
-  **Reset displays to native on quit** (on by default) does the same when the
-  app closes or Gaming Mode starts. Turn it off and a kept mode stays until you
-  reset it.
+- **Reset changed displays to native** puts the unsaved ones back at once, and
+  **Reset unsaved displays to native on quit** (on by default) does the same when
+  the app closes or Gaming Mode starts. Turn it off and a kept mode stays until
+  you reset it.
 
 ### Window layout
 
@@ -196,8 +205,11 @@ the moment of the press are affected, and other virtual desktops are ignored.
 
 - Closing the window or pressing `Alt+F4` hides the app in the system tray.
 - The app has its own taskbar button and also floats free; a normal Windows minimize minimizes to the taskbar.
-- Double-clicking the tray icon switches modes.
-- Right-clicking it opens the app, switches modes, quits, and shows your loadout.
+- Left- or right-clicking the tray icon opens a menu: **Open**, every saved game
+  (click one to select that profile and start Gaming Mode; they are disabled
+  while Gaming Mode is on), the mode switch, **Activate without resolution**,
+  and **Quit**.
+- Double-clicking the tray icon opens the app.
 - Only one instance runs; launching it again brings the existing window forward.
 
 > [!TIP]
