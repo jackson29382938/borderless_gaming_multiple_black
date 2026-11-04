@@ -299,6 +299,8 @@ struct Settings {
     gaming_overrides_screen_resolution: bool,
     // Programs (by exe path) that "Quit other apps" leaves open.
     quit_keep: Vec<String>,
+    // Comma-separated programs Quit ends outright if they ignore a polite close.
+    quit_force: String,
     window_transparency: u8,
     tray_close_notice_acknowledged: bool,
 }
@@ -332,6 +334,7 @@ impl Default for Settings {
             reset_resolution_on_quit: true,
             gaming_overrides_screen_resolution: true,
             quit_keep: Vec::new(),
+            quit_force: "PulseSecure, Grok Bot, SystemSettings, Taskmgr".to_owned(),
             window_transparency: 0,
             tray_close_notice_acknowledged: false,
         }
@@ -1359,8 +1362,7 @@ impl GuiApp {
             if let Err(error) = perf::power_high() {
                 errors.push(error);
             }
-            let game_exe = self.selected_game_exe();
-            self.apps_note = memory_note(&boost::free_memory(game_exe.as_deref().map(Path::new)));
+            self.apps_note = memory_note(&boost::free_memory(&self.spared_game()));
         }
         self.restore_actions_failed = was_enabled && !errors.is_empty();
         if self.restore_actions_failed {
@@ -1621,6 +1623,15 @@ impl GuiApp {
         self.selected_profile_mut()
             .map(|profile| profile.exe.trim().to_owned())
             .filter(|exe| !exe.is_empty())
+    }
+
+    /// The game Freeze, Quit and Free up memory must leave alone: the selected
+    /// program and the game Gaming Mode is following.
+    fn spared_game(&mut self) -> boost::Game {
+        boost::Game {
+            exe: self.selected_game_exe().map(PathBuf::from),
+            pid: self.watched_pid,
+        }
     }
 
     fn selected_profile_mut(&mut self) -> Option<&mut GameProfile> {
@@ -2362,7 +2373,7 @@ impl GuiApp {
                 };
                 freeze = animated_text_button(ui, label, size, AnimatedButtonTone::Secondary, false)
                     .on_hover_text(
-                        "Pauses every other app with a window right now, plus background programs such as OneDrive, Dropbox, Google Drive, Adobe Creative Cloud helpers, animated wallpapers and Phone Link, and resumes them all when pressed once more or when Desktop Mode returns. Nothing is lost: a paused app keeps its memory. Launchers, voice chat, capture and overlay tools, Windows system apps and the selected game are left alone.",
+                        "Pauses every other app with a window right now, plus background programs such as OneDrive, Dropbox, Google Drive, Adobe Creative Cloud helpers, animated wallpapers and Phone Link, and resumes them all when pressed once more or when Desktop Mode returns. Nothing is lost: a paused app keeps its memory. Launchers, voice chat, capture and overlay tools and Windows system apps are left alone, and so is the game: the selected program, anything running from its install folder, everything it starts and anything working the graphics card hard.",
                     )
                     .clicked();
                 quit = animated_text_button(
@@ -2377,7 +2388,7 @@ impl GuiApp {
                     false,
                 )
                 .on_hover_text(
-                    "Asks every other open app to close, like its close button, including File Explorer folders, Store apps such as Settings and apps on other virtual desktops, then lists any still open after a few seconds: an app with unsaved work asks first, and one that hides in the tray may stay open. Apps ticked under \"Keep open when quitting\", launchers, voice chat, capture and overlay tools, Windows system apps and the selected game are left alone.",
+                    "Asks every other open app to close, like its close button, including File Explorer folders, Store apps such as Settings and apps on other virtual desktops, then lists any still open after a few seconds: an app with unsaved work asks first, and one that hides in the tray may stay open. Programs in the force-close list are ended after about two seconds if they ignore that, and with all displays selected the extra virtual desktops are closed too. Apps ticked under \"Keep open when quitting\", launchers, voice chat, capture and overlay tools and Windows system apps are left alone, and so is the game: the selected program, anything running from its install folder, everything it starts and anything working the graphics card hard.",
                 )
                 .clicked();
             });
@@ -2389,7 +2400,7 @@ impl GuiApp {
                 false,
             )
             .on_hover_text(
-                "Asks Windows to take the idle memory back from every other program so the game gets it without waiting. Nothing is closed or lost: a program fetches back what it still uses, so it may be slower for a moment when you return to it. Launchers, voice chat, capture and overlay tools, Windows system apps and the selected game are left alone. The graphics card's own memory cannot be cleared from outside: closing the apps that use it, with Quit other apps, is what frees it.",
+                "Asks Windows to take the idle memory back from every other program so the game gets it without waiting. Nothing is closed or lost: a program fetches back what it still uses, so it may be slower for a moment when you return to it. Launchers, voice chat, capture and overlay tools and Windows system apps are left alone, and so is the game and anything running from its install folder. The graphics card's own memory cannot be cleared from outside: closing the apps that use it, with Quit other apps, is what frees it.",
             )
             .clicked();
         });
@@ -2398,11 +2409,10 @@ impl GuiApp {
             ui.add_space(3.0);
             ui.label(RichText::new(&self.apps_note).size(12.0).color(TEXT_MUTED));
         }
-        let game_exe = self.selected_game_exe();
-        let game_path = game_exe.as_deref().map(Path::new);
+        let game = self.spared_game();
         let only = self.settings.features.scope(self.target_monitor().as_ref());
         if refresh {
-            self.quit_candidates = boost::closable_apps(game_path, only);
+            self.quit_candidates = boost::closable_apps(&game, only);
         }
         if !freeze && !quit && !free {
             return;
@@ -2411,17 +2421,17 @@ impl GuiApp {
         self.errors.clear();
         if free {
             // Memory is shared by every monitor, so the screen scope does not apply.
-            self.apps_note = memory_note(&boost::free_memory(game_path));
+            self.apps_note = memory_note(&boost::free_memory(&game));
         } else if quit {
             self.frozen_apps = 0;
             self.quit_running = true;
             self.apps_note = "Closing the other apps...".to_owned();
-            let game_exe = game_exe.clone();
             let keep = self.settings.quit_keep.clone();
+            let force = self.settings.quit_force.clone();
             let (sender, context) = (self.quit_sender.clone(), ui.ctx().clone());
             // Waits for the apps to go, which would freeze the window here.
             thread::spawn(move || {
-                let report = boost::close_others(game_exe.as_deref().map(Path::new), only, &keep);
+                let report = boost::close_others(&game, only, &keep, &force);
                 let _ = sender.send(report);
                 context.request_repaint();
             });
@@ -2430,7 +2440,7 @@ impl GuiApp {
             self.frozen_apps = 0;
             self.apps_note = "Resumed the frozen apps.".to_owned();
         } else {
-            match boost::suspend_others(game_path, only) {
+            match boost::suspend_others(&game, only) {
                 Ok(count) => {
                     self.frozen_apps = count;
                     self.apps_note = format!("Froze {}.", app_count(count));
@@ -2482,6 +2492,18 @@ impl GuiApp {
                 if ui.small_button("Refresh").clicked() {
                     refresh = true;
                 }
+                ui.separator();
+                ui.label(
+                    RichText::new(
+                        "Force-close after about two seconds if they ignore Quit (names, separated by commas):",
+                    )
+                    .size(12.0)
+                    .color(TEXT_MUTED),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.quit_force)
+                        .desired_width(f32::INFINITY),
+                );
             });
         refresh || response.header_response.clicked()
     }
@@ -3088,7 +3110,7 @@ impl eframe::App for GuiApp {
 
         while let Ok(report) = self.quit_reports.try_recv() {
             self.quit_running = false;
-            self.apps_note = quit_note(report.asked, &report.left);
+            self.apps_note = quit_note(report.asked, &report.left, report.forced, report.desktops);
             self.quit_candidates = report.open;
         }
 
@@ -3318,11 +3340,25 @@ fn app_count(count: usize) -> String {
     format!("{count} app{}", if count == 1 { "" } else { "s" })
 }
 
-/// What Quit achieved: how many apps went and which ones stayed.
-fn quit_note(asked: usize, left: &[String]) -> String {
-    if asked == 0 && left.is_empty() {
-        return "No other apps to close.".to_owned();
+/// What Quit achieved: how many apps went, which ones stayed, which programs had
+/// to be ended outright and how many extra virtual desktops were closed.
+fn quit_note(asked: usize, left: &[String], forced: usize, desktops: usize) -> String {
+    let mut note = if asked == 0 && left.is_empty() {
+        "No other apps to close.".to_owned()
+    } else {
+        closed_note(asked, left)
+    };
+    if forced > 0 {
+        note.push_str(&format!(" Force-closed {forced}."));
     }
+    if desktops > 0 {
+        let plural = if desktops == 1 { "" } else { "s" };
+        note.push_str(&format!(" Closed {desktops} extra desktop{plural}."));
+    }
+    note
+}
+
+fn closed_note(asked: usize, left: &[String]) -> String {
     let closed = asked.saturating_sub(left.len());
     if left.is_empty() {
         return format!("Closed {}.", app_count(closed));
@@ -4822,16 +4858,25 @@ mod tests {
     #[test]
     fn quit_note_says_what_closed_and_what_is_left() {
         let left = |titles: &[&str]| titles.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>();
-        assert_eq!(quit_note(0, &[]), "No other apps to close.");
-        assert_eq!(quit_note(3, &[]), "Closed 3 apps.");
+        assert_eq!(quit_note(0, &[], 0, 0), "No other apps to close.");
+        assert_eq!(quit_note(3, &[], 0, 0), "Closed 3 apps.");
         assert_eq!(
-            quit_note(3, &left(&["Notepad"])),
+            quit_note(3, &left(&["Notepad"]), 0, 0),
             "Closed 2 apps. Still open: \"Notepad\". They may be asking to save or hiding in the tray."
         );
         let many = left(&["a", "b", "c", "d", "e", "f"]);
-        assert!(quit_note(6, &many).contains("\"a\", \"b\", \"c\", \"d\" and 2 more"));
+        assert!(quit_note(6, &many, 0, 0).contains("\"a\", \"b\", \"c\", \"d\" and 2 more"));
         // An app kept open and already counted out never makes the count negative.
-        assert!(quit_note(0, &left(&["Kept"])).starts_with("Closed 0 apps."));
+        assert!(quit_note(0, &left(&["Kept"]), 0, 0).starts_with("Closed 0 apps."));
+        // Forced programs and closed desktops are reported even when nothing was asked.
+        assert_eq!(
+            quit_note(0, &[], 2, 1),
+            "No other apps to close. Force-closed 2. Closed 1 extra desktop."
+        );
+        assert_eq!(
+            quit_note(4, &[], 1, 3),
+            "Closed 4 apps. Force-closed 1. Closed 3 extra desktops."
+        );
     }
 
     #[test]

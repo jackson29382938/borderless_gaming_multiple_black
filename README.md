@@ -184,7 +184,18 @@ while a mode is on. The app's own window is left alone.
 ### Freeze or quit other apps
 
 Both buttons work the moment you press them, in Desktop Mode or Gaming Mode.
-Select your game's profile first so it is left alone.
+
+**Your game is never touched**, even when the profile points at a launcher and the
+game that actually runs is a different program. Freeze, Quit and Free up memory
+all spare:
+
+- the game Gaming Mode is following, and the selected profile's program
+- every program running from the same install folder as the selected program
+  (for example `MXGP26.exe` is a launcher and `MXGP26-Win64-Shipping.exe` is the
+  game, in a subfolder), but never a whole drive
+- everything those programs start, however deep
+- any program working the graphics card hard (over 20% for a third of a second),
+  which catches a game that is not selected at all
 
 - **Freeze other apps** pauses every other app that has a window and keeps its
   memory, plus a short list of windowless programs that compete with a game for
@@ -204,7 +215,12 @@ Select your game's profile first so it is left alone.
   then lists what is still open. Game launchers, voice chat, capture and overlay
   tools, music apps, Windows system apps and your game are always spared. An app
   with unsaved work asks first, and one that hides in the tray when closed stays
-  open, so it is named in the result. Quitting cannot be undone.
+  open, so it is named in the result. Programs in the **force-close list** (by
+  default PulseSecure, Grok Bot, SystemSettings and Taskmgr, edited under **Keep
+  open when quitting**) are ended outright after about two seconds if they are
+  still running. With all displays selected, it also closes the extra virtual
+  desktops, so every window ends up on the one that remains. Quitting cannot be
+  undone.
 - **Keep open when quitting** lists the apps that **Quit other apps** would close;
   tick the ones to spare (press **Refresh** after opening something new). When
   any are ticked the button reads **Quit all but kept**. The choice is saved, and
@@ -244,7 +260,7 @@ using right now, and reports how much is ready for the game before and after.
 Nothing is closed and nothing is lost: a trimmed program loads what it needs
 again from disk, so it can be a little slow for a moment when you switch back to
 it. Launchers, voice chat, capture and overlay tools, Windows system apps and
-the selected game are skipped. It only helps when memory is tight; with plenty
+the game are skipped. It only helps when memory is tight; with plenty
 free it changes little, and the number right after can read low because Windows
 counts trimmed memory a moment later.
 
