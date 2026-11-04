@@ -5,13 +5,14 @@ use std::{
     os::windows::{ffi::OsStringExt, io::AsRawHandle},
     path::{Path, PathBuf},
     process::{Child, Command},
+    sync::atomic::{AtomicU32, Ordering},
     thread,
     time::{Duration, Instant},
 };
 
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT},
+        Foundation::{CloseHandle, E_ACCESSDENIED, HANDLE, HWND, LPARAM, RECT},
         Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
         System::Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -29,13 +30,15 @@ use windows::{
             QueryFullProcessImageNameW, WaitForSingleObject,
         },
         UI::WindowsAndMessaging::{
-            EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindow,
-            GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-            HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible,
-            SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-            SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-            WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-            WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+            EnumChildWindows, EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
+            GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+            GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
+            IsIconic, IsWindow, IsWindowVisible, IsZoomed, SW_RESTORE, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+            SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow,
+            SwitchToThisWindow, WINDOWPLACEMENT, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE,
+            WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE,
+            WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
         },
     },
     core::{BOOL, PCWSTR, PWSTR},
@@ -45,6 +48,22 @@ use crate::display::Bounds;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const POLL_ATTEMPTS: u32 = 60;
+
+/// How often, and for how long, a game's window is checked after it is placed.
+/// Many games put their title bar or old size back once they finish loading.
+const GUARD_INTERVAL: Duration = Duration::from_millis(500);
+const GUARD_ATTEMPTS: u32 = 120;
+/// A game that keeps undoing the placement is left alone after this many fixes.
+const GUARD_FIXES: u32 = 8;
+
+/// Counts placements, so the thread guarding an earlier one stops as soon as the
+/// window is given back or another game is started.
+static PLACEMENT: AtomicU32 = AtomicU32::new(0);
+
+/// Stops any thread still guarding a game window.
+pub fn stop_guarding() {
+    PLACEMENT.fetch_add(1, Ordering::SeqCst);
+}
 
 /// A launched game that quits sooner than this is assumed to be a launcher stub
 /// handing off to another process, so its exit does not end Gaming Mode.
@@ -72,27 +91,50 @@ pub struct RunningApp {
 pub struct Undo {
     hwnd: HWND,
     style: isize,
-    rect: RECT,
+    ex_style: isize,
+    /// Where the window was and whether it was normal, maximized or minimized.
+    placement: WINDOWPLACEMENT,
 }
 
 impl Undo {
+    fn capture(hwnd: HWND) -> Self {
+        Self {
+            hwnd,
+            style: unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) },
+            ex_style: unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) },
+            placement: placement(hwnd),
+        }
+    }
+
     pub fn apply(self) {
+        stop_guarding();
         if !unsafe { IsWindow(Some(self.hwnd)) }.as_bool() {
             return;
         }
         unsafe {
             SetWindowLongPtrW(self.hwnd, GWL_STYLE, self.style);
+            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, self.ex_style);
             let _ = SetWindowPos(
                 self.hwnd,
                 None,
-                self.rect.left,
-                self.rect.top,
-                self.rect.right - self.rect.left,
-                self.rect.bottom - self.rect.top,
-                SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
+            let _ = SetWindowPlacement(self.hwnd, &self.placement);
         }
     }
+}
+
+fn placement(hwnd: HWND) -> WINDOWPLACEMENT {
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    let _ = unsafe { GetWindowPlacement(hwnd, &mut placement) };
+    placement
 }
 
 /// A Job Object holding a launched game and everything it starts, so a stub that
@@ -163,21 +205,30 @@ pub struct Started {
     pub undo: Option<Undo>,
     /// Set for a launched game, so processes it hands off to are followed too.
     pub job: Option<Job>,
+    /// Something the user should know, e.g. the window could not be placed.
+    pub warning: Option<String>,
 }
 
 /// Adopts `exe` if it is already running, otherwise launches it. When `area` is
 /// given the window is made borderless on that rectangle.
 pub fn start(exe: &Path, area: Option<Bounds>) -> Result<Started, String> {
     if let Some(window) = running_instance(exe) {
-        let undo = area.map(|area| adopt(window.hwnd, area));
-        if undo.is_none() {
-            bring_to_front(window.hwnd);
-        }
+        let (undo, warning) = match area {
+            Some(area) => {
+                let undo = Undo::capture(window.hwnd);
+                (Some(undo), place(window.hwnd, area).err().map(warn))
+            }
+            None => {
+                bring_to_front(window.hwnd);
+                (None, None)
+            }
+        };
         return Ok(Started {
             pid: window.pid,
             adopted: true,
             undo,
             job: None,
+            warning,
         });
     }
     // Running with no visible window (still loading, in the tray, on another
@@ -185,13 +236,15 @@ pub fn start(exe: &Path, area: Option<Bounds>) -> Result<Started, String> {
     // once one shows up.
     if let Some(pid) = running_root(exe) {
         if let Some(area) = area {
-            thread::spawn(move || place_window(pid, area));
+            let exe = exe.to_path_buf();
+            thread::spawn(move || place_window(pid, &exe, area));
         }
         return Ok(Started {
             pid,
             adopted: true,
             undo: None,
             job: None,
+            warning: None,
         });
     }
 
@@ -207,13 +260,15 @@ pub fn start(exe: &Path, area: Option<Bounds>) -> Result<Started, String> {
     // CREATE_SUSPENDED would close that gap if a launcher ever races it.
     let job = Job::create().filter(|job| job.assign(&child).is_ok());
     if let Some(area) = area {
-        thread::spawn(move || place_window(pid, area));
+        let exe = exe.to_path_buf();
+        thread::spawn(move || place_window(pid, &exe, area));
     }
     Ok(Started {
         pid,
         adopted: false,
         undo: None,
         job,
+        warning: None,
     })
 }
 
@@ -288,6 +343,8 @@ pub(crate) struct Window {
     pub(crate) hwnd: HWND,
     pub(crate) pid: u32,
     area: i64,
+    /// Hidden by the shell: on another virtual desktop or a suspended Store app.
+    cloaked: bool,
 }
 
 unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -303,25 +360,78 @@ unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
             size_of::<u32>() as u32,
         )
     };
-    if cloaked == 0
-        && unsafe { IsWindowVisible(hwnd) }.as_bool()
-        && unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
-    {
+    // A minimized window's own rectangle is a tiny one parked off screen; its size
+    // is where it returns to.
+    let sized = if unsafe { IsIconic(hwnd) }.as_bool() {
+        rect = placement(hwnd).rcNormalPosition;
+        true
+    } else {
+        unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
+    };
+    if unsafe { IsWindowVisible(hwnd) }.as_bool() && sized {
         let mut pid = 0;
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
         windows.push(Window {
             hwnd,
             pid,
             area: i64::from(rect.right - rect.left) * i64::from(rect.bottom - rect.top),
+            cloaked: cloaked != 0,
         });
     }
     true.into()
 }
 
+/// Windows on screen right now: visible and not cloaked.
 pub(crate) fn top_level_windows() -> Vec<Window> {
+    let mut windows = all_top_level_windows();
+    windows.retain(|window| !window.cloaked);
+    windows
+}
+
+/// Visible windows including the cloaked ones, which are still open apps.
+pub(crate) fn all_top_level_windows() -> Vec<Window> {
     let mut windows = Vec::new();
     let _ = unsafe { EnumWindows(Some(collect), LPARAM((&raw mut windows) as isize)) };
     windows
+}
+
+pub(crate) const CORE_WINDOW: &str = "Windows.UI.Core.CoreWindow";
+
+unsafe extern "system" fn find_core_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if window_class(hwnd) != CORE_WINDOW {
+        return true.into();
+    }
+    let found = unsafe { &mut *(lparam.0 as *mut Option<u32>) };
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    *found = Some(pid);
+    false.into()
+}
+
+/// The process of the Store app drawn inside an ApplicationFrameHost window.
+pub(crate) fn hosted_pid(frame: HWND) -> Option<u32> {
+    let mut found = None;
+    let _ = unsafe {
+        EnumChildWindows(
+            Some(frame),
+            Some(find_core_window),
+            LPARAM((&raw mut found) as isize),
+        )
+    };
+    // A suspended app's window is cloaked and stands apart from its frame.
+    found.or_else(|| {
+        let title = window_title(frame);
+        all_top_level_windows().into_iter().find_map(|window| {
+            (window_class(window.hwnd) == CORE_WINDOW && window_title(window.hwnd) == title)
+                .then_some(window.pid)
+        })
+    })
+}
+
+pub(crate) fn window_class(hwnd: HWND) -> String {
+    let mut buffer = [0_u16; 256];
+    let len = unsafe { GetClassNameW(hwnd, &mut buffer) }.max(0) as usize;
+    String::from_utf16_lossy(&buffer[..len])
 }
 
 /// A normal, user-facing window: unowned and not a tool palette.
@@ -359,7 +469,8 @@ pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     normalize(a) == normalize(b)
 }
 
-/// The biggest visible window of any running copy of `exe`.
+/// The main window of any running copy of `exe`: an unowned one beats a splash
+/// screen or dialog, then the biggest wins.
 fn running_instance(exe: &Path) -> Option<Window> {
     let mut paths: HashMap<u32, Option<PathBuf>> = HashMap::new();
     top_level_windows()
@@ -371,21 +482,19 @@ fn running_instance(exe: &Path) -> Option<Window> {
                 .as_deref()
                 .is_some_and(|path| same_path(path, exe))
         })
-        .max_by_key(|window| window.area)
+        .max_by_key(|window| (is_app_window(window.hwnd), window.area))
 }
 
-/// A running copy of `exe`, window or not: the one whose parent is not itself a
-/// copy, so a game with helper processes is followed from its root. A copy whose
-/// path cannot be read still counts by file name, since a duplicate launch is worse.
-fn running_root(exe: &Path) -> Option<u32> {
-    let name = exe.file_name()?.to_string_lossy().to_lowercase();
-    let own = unsafe { GetCurrentProcessId() };
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
+/// Every running process as (pid, parent pid, lowercase file name).
+pub(crate) fn processes() -> Vec<(u32, u32, String)> {
+    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return Vec::new();
+    };
     let mut entry = PROCESSENTRY32W {
         dwSize: size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
     };
-    let mut copies = Vec::new();
+    let mut found = Vec::new();
     let mut more = unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok();
     while more {
         let len = entry
@@ -393,15 +502,39 @@ fn running_root(exe: &Path) -> Option<u32> {
             .iter()
             .position(|&unit| unit == 0)
             .unwrap_or(entry.szExeFile.len());
-        if entry.th32ProcessID != own
-            && String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase() == name
-            && process_path(entry.th32ProcessID).is_none_or(|path| same_path(&path, exe))
-        {
-            copies.push((entry.th32ProcessID, entry.th32ParentProcessID));
-        }
+        let name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
+        found.push((entry.th32ProcessID, entry.th32ParentProcessID, name));
         more = unsafe { Process32NextW(snapshot, &mut entry) }.is_ok();
     }
     let _ = unsafe { CloseHandle(snapshot) };
+    found
+}
+
+/// Every running copy of `exe` as (pid, parent pid), window or not. A copy whose
+/// path cannot be read still counts by file name, since a duplicate launch is worse.
+pub(crate) fn copies(exe: &Path) -> Vec<(u32, u32)> {
+    let Some(name) = exe
+        .file_name()
+        .map(|name| name.to_string_lossy().to_lowercase())
+    else {
+        return Vec::new();
+    };
+    let own = unsafe { GetCurrentProcessId() };
+    processes()
+        .into_iter()
+        .filter(|(pid, _, file)| {
+            *pid != own
+                && *file == name
+                && process_path(*pid).is_none_or(|path| same_path(&path, exe))
+        })
+        .map(|(pid, parent, _)| (pid, parent))
+        .collect()
+}
+
+/// A running copy of `exe`, window or not: the one whose parent is not itself a
+/// copy, so a game with helper processes is followed from its root.
+fn running_root(exe: &Path) -> Option<u32> {
+    let copies = copies(exe);
     copies
         .iter()
         .find(|(_, parent)| copies.iter().all(|(pid, _)| pid != parent))
@@ -409,19 +542,18 @@ fn running_root(exe: &Path) -> Option<u32> {
         .map(|&(pid, _)| pid)
 }
 
-// ponytail: matches by the launched PID only, so launcher stubs that hand off to another
-// process are not followed, placement happens once, and elevated games cannot be moved
-// (UIPI). Add a process-tree or exe-name match if a game needs it.
-fn place_window(pid: u32, bounds: Bounds) {
+// ponytail: finds the window by the started PID, then by exe path, so a game that
+// restarts itself is still found; a launcher stub that hands off to a different exe is
+// not. Elevated games cannot be moved (UIPI), which is reported only when adopted.
+fn place_window(pid: u32, exe: &Path, bounds: Bounds) {
     let mut previous = None;
     for _ in 0..POLL_ATTEMPTS {
         thread::sleep(POLL_INTERVAL);
-        let found = find_window(pid);
+        let found = find_window(pid).or_else(|| running_instance(exe).map(|window| window.hwnd));
         // The same window on two polls in a row means it is past its splash screen.
         if found.is_some() && found == previous {
             if let Some(hwnd) = found {
-                make_borderless(hwnd, bounds);
-                bring_to_front(hwnd);
+                let _ = place(hwnd, bounds);
             }
             return;
         }
@@ -433,25 +565,70 @@ fn find_window(pid: u32) -> Option<HWND> {
     top_level_windows()
         .into_iter()
         .filter(|window| window.pid == pid)
-        .max_by_key(|window| window.area)
+        .max_by_key(|window| (is_app_window(window.hwnd), window.area))
         .map(|window| window.hwnd)
 }
 
-/// Takes over an already-open window, remembering how to give it back.
-fn adopt(hwnd: HWND, bounds: Bounds) -> Undo {
-    let mut rect = RECT::default();
-    let _ = unsafe { GetWindowRect(hwnd, &mut rect) };
-    let undo = Undo {
-        hwnd,
-        style: unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) },
-        rect,
-    };
-    if unsafe { IsIconic(hwnd) }.as_bool() {
-        let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
-    }
-    make_borderless(hwnd, bounds);
+/// Makes a window borderless on `bounds`, raises it and keeps it there.
+fn place(hwnd: HWND, bounds: Bounds) -> windows::core::Result<()> {
+    let placed = make_borderless(hwnd, bounds);
     bring_to_front(hwnd);
-    undo
+    if placed.is_ok() {
+        guard(hwnd, bounds);
+    }
+    placed
+}
+
+fn warn(error: windows::core::Error) -> String {
+    if error.code() == E_ACCESSDENIED {
+        "The game runs as administrator, so Windows will not let this app move it. \
+         Start this app as administrator too."
+            .into()
+    } else {
+        format!("Could not place the game's window: {error}")
+    }
+}
+
+/// True when a window has no title bar or sizing frame and sits on `bounds`.
+fn is_placed(style: u32, rect: RECT, bounds: Bounds) -> bool {
+    let near = |a: i32, b: i32| (a - b).abs() <= 2;
+    style & (WS_CAPTION | WS_THICKFRAME).0 == 0
+        && near(rect.left, bounds.x)
+        && near(rect.top, bounds.y)
+        && near(rect.right - rect.left, bounds.width as i32)
+        && near(rect.bottom - rect.top, bounds.height as i32)
+}
+
+/// Puts a placed window back on `bounds` whenever the game undoes it, for a
+/// while after the placement. A minimized window is left alone.
+fn guard(hwnd: HWND, bounds: Bounds) {
+    let id = PLACEMENT.fetch_add(1, Ordering::SeqCst) + 1;
+    // HWND is not Send; the raw value is.
+    let raw = hwnd.0 as isize;
+    thread::spawn(move || {
+        let hwnd = HWND(raw as *mut c_void);
+        let mut fixes = 0;
+        for _ in 0..GUARD_ATTEMPTS {
+            thread::sleep(GUARD_INTERVAL);
+            if PLACEMENT.load(Ordering::SeqCst) != id || !unsafe { IsWindow(Some(hwnd)) }.as_bool()
+            {
+                return;
+            }
+            let mut rect = RECT::default();
+            let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+            if unsafe { IsIconic(hwnd) }.as_bool()
+                || unsafe { GetWindowRect(hwnd, &mut rect) }.is_err()
+                || is_placed(style, rect, bounds)
+            {
+                continue;
+            }
+            if fixes == GUARD_FIXES {
+                return;
+            }
+            fixes += 1;
+            let _ = make_borderless(hwnd, bounds);
+        }
+    });
 }
 
 /// Puts a window above every other normal window and gives it the foreground.
@@ -475,15 +652,28 @@ fn bring_to_front(hwnd: HWND) {
         if attached {
             let _ = AttachThreadInput(ours, theirs, false);
         }
+        // Windows still refuses the foreground to some apps; this call does not.
+        if GetForegroundWindow() != hwnd {
+            SwitchToThisWindow(hwnd, true);
+        }
     }
 }
 
-fn make_borderless(hwnd: HWND, bounds: Bounds) {
+/// Strips the title bar, frame and borders and puts the window on `bounds`. The
+/// error is the move failing, typically access denied for an elevated game.
+fn make_borderless(hwnd: HWND, bounds: Bounds) -> windows::core::Result<()> {
     let chrome = (WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX).0;
+    let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0;
     unsafe {
+        // A maximized or minimized window ignores a new size until it is restored.
+        if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
         SetWindowLongPtrW(hwnd, GWL_STYLE, ((style & !chrome) | WS_POPUP.0) as isize);
-        let _ = SetWindowPos(
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex_style & !edges) as isize);
+        SetWindowPos(
             hwnd,
             Some(HWND_TOP),
             bounds.x,
@@ -491,7 +681,7 @@ fn make_borderless(hwnd: HWND, bounds: Bounds) {
             bounds.width as i32,
             bounds.height as i32,
             SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-        );
+        )
     }
 }
 
@@ -517,6 +707,27 @@ mod tests {
 
         let sloppy = exe.to_string_lossy().replace('\\', "/").to_uppercase();
         assert!(same_path(&found, Path::new(&sloppy)));
+    }
+
+    #[test]
+    fn a_window_counts_as_placed_only_without_a_title_bar_and_on_the_area() {
+        let bounds = Bounds {
+            x: 1920,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        };
+        let on_area = RECT {
+            left: 1921,
+            top: 0,
+            right: 4480,
+            bottom: 1440,
+        };
+        assert!(is_placed(WS_POPUP.0, on_area, bounds));
+        assert!(!is_placed(WS_POPUP.0 | WS_CAPTION.0, on_area, bounds));
+        assert!(!is_placed(WS_POPUP.0 | WS_THICKFRAME.0, on_area, bounds));
+        let moved = RECT { left: 0, ..on_area };
+        assert!(!is_placed(WS_POPUP.0, moved, bounds));
     }
 
     #[test]

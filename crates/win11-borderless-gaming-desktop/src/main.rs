@@ -10,6 +10,7 @@ mod game;
 mod gui;
 mod hotkey;
 mod layout;
+mod perf;
 mod sound;
 
 use windows::{
