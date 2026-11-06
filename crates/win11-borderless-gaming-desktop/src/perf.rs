@@ -1,163 +1,199 @@
-//! Performance: gives the game the processor, the graphics scheduler and the
-//! fastest power plan while Gaming Mode is on. The power plan is written to a recovery file first, so a
-//! crash cannot leave the computer on High Performance; the next start puts the
-//! original back.
+//! Temporary game CPU priority and optional AC-only power tuning.
 
-use std::{
-    collections::HashSet,
-    ffi::c_void,
-    fs,
-    mem::size_of,
-    path::{Path, PathBuf},
-    ptr,
-    sync::atomic::{AtomicU32, Ordering},
-    thread,
-    time::Duration,
-};
+use std::{fs, ptr};
 
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree},
+        Foundation::{ERROR_INVALID_PARAMETER, ERROR_SUCCESS, HLOCAL, LocalFree},
         System::{
-            Power::{PowerGetActiveScheme, PowerSetActiveScheme},
+            Power::{
+                GetSystemPowerStatus, PowerGetActiveScheme, PowerSetActiveScheme,
+                SYSTEM_POWER_STATUS,
+            },
             Threading::{
-                HIGH_PRIORITY_CLASS, OpenProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-                PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-                PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
-                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, ProcessPowerThrottling,
-                SetPriorityClass, SetProcessInformation,
+                ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass,
+                IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_CREATION_FLAGS,
+                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, SetPriorityClass,
             },
         },
     },
-    core::GUID,
+    core::{GUID, Owned},
 };
 
-use crate::{game, gui};
+use crate::{game::ProcessIdentity, gui};
 
 const POWER_FILE: &str = "power_plan.txt";
-
-/// Windows' own plans, in the order they are tried. Ultimate Performance only
-/// exists where the user has added it.
+const PRIORITY_FILE: &str = "game_priority.txt";
 const ULTIMATE: GUID = GUID::from_u128(0xe9a42b02_d5df_448d_aa00_03f14749eb61);
 const HIGH: GUID = GUID::from_u128(0x8c5e7fda_e8bf_4a96_9a85_a6e23a8c635c);
 
-/// How often the game's processes are looked at again: a game that starts helper
-/// processes later (they do not inherit the priority) catches up within this.
-const BOOST_INTERVAL: Duration = Duration::from_secs(3);
-
-/// Counts boosts, so the thread of an earlier one stops once Gaming Mode ends.
-static BOOST: AtomicU32 = AtomicU32::new(0);
-
-/// The graphics scheduler's High class (`D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH`).
-const GPU_PRIORITY_HIGH: i32 = 4;
-
-// Not wrapped by the `windows` crate.
-#[link(name = "gdi32", kind = "raw-dylib")]
-unsafe extern "system" {
-    fn D3DKMTSetProcessSchedulingPriorityClass(process: HANDLE, class: i32) -> i32;
+pub(crate) fn on_ac_power() -> bool {
+    let mut status = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&mut status) }.is_ok() && status.ACLineStatus == 1
 }
 
-/// Gives every process of `exe` high CPU priority and keeps Windows from
-/// throttling it, now and as new ones appear, until `release`.
-///
-/// ponytail: the priority is left as is when Gaming Mode ends, which is harmless
-/// for a game that keeps running. Real-time priority is avoided on purpose: it can
-/// starve the mouse, keyboard and audio. Add a restore if High ever matters.
-pub(crate) fn boost_game(exe: &Path) {
-    let generation = BOOST.fetch_add(1, Ordering::SeqCst) + 1;
-    let exe: PathBuf = exe.to_path_buf();
-    thread::spawn(move || {
-        let mut done: HashSet<u32> = HashSet::new();
-        while BOOST.load(Ordering::SeqCst) == generation {
-            let running: Vec<u32> = game::copies(&exe).into_iter().map(|(pid, _)| pid).collect();
-            done.retain(|pid| running.contains(pid));
-            for pid in running {
-                if done.insert(pid) {
-                    boost_process(pid);
-                }
-            }
-            thread::sleep(BOOST_INTERVAL);
-        }
-    });
-}
-
-/// Switches to the High Performance plan, remembering the one it replaces.
 pub(crate) fn power_high() -> Result<(), String> {
+    if !on_ac_power() {
+        return Ok(());
+    }
     let original = active_scheme().ok_or("Performance: the power plan could not be read.")?;
     if original == HIGH || original == ULTIMATE {
         return Ok(());
     }
     let path =
         gui::recovery_file(POWER_FILE).ok_or("Performance: the recovery folder is unavailable.")?;
-    fs::write(&path, encode(original))
-        .map_err(|error| format!("Performance: could not save the power plan: {error}"))?;
-    if [ULTIMATE, HIGH]
-        .iter()
-        .any(|scheme| unsafe { PowerSetActiveScheme(None, Some(ptr::from_ref(scheme))) } == ERROR_SUCCESS)
-    {
+    if path.exists() {
+        return Err(
+            "Performance: restore the previous power plan before applying a new one.".to_owned(),
+        );
+    }
+    gui::write_recovery(&path, &format!("{} {}", encode(original), encode(HIGH)))?;
+    if unsafe { PowerSetActiveScheme(None, Some(ptr::from_ref(&HIGH))) } == ERROR_SUCCESS {
         Ok(())
     } else {
         let _ = fs::remove_file(path);
-        Err("Performance: Windows would not switch to the High Performance power plan.".to_owned())
+        Err("Performance: Windows would not switch to High Performance.".to_owned())
     }
 }
 
-/// Stops boosting and puts the original power plan back. Idempotent; also runs at
-/// start-up to repair a crash.
-pub(crate) fn release() {
-    BOOST.fetch_add(1, Ordering::SeqCst);
-    let Some(path) = gui::recovery_file(POWER_FILE) else {
-        return;
-    };
-    if let Ok(text) = fs::read_to_string(&path)
-        && let Some(original) = decode(&text)
-        // A plan the user picked since is theirs to keep.
-        && active_scheme().is_some_and(|now| now == HIGH || now == ULTIMATE)
-    {
-        let _ = unsafe { PowerSetActiveScheme(None, Some(ptr::from_ref(&original))) };
-    }
-    let _ = fs::remove_file(path);
-}
-
-/// High priority, and an opt-out from the efficiency throttling and timer
-/// resolution limits Windows applies to processes it considers unimportant.
-/// Returns whether the priority was raised; a protected or elevated game stays as it is.
-fn boost_process(pid: u32) -> bool {
-    let Ok(process) = (unsafe {
+pub(crate) fn prioritize(identity: ProcessIdentity) -> Result<(), String> {
+    release_priority()?;
+    let process = unsafe {
         OpenProcess(
             PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
             false,
-            pid,
+            identity.pid,
         )
-    }) else {
-        return false;
+    }
+    .map_err(|error| format!("Game CPU priority: {error}"))?;
+    let process = unsafe { Owned::new(process) };
+    if ProcessIdentity::from_handle(identity.pid, *process) != Some(identity) {
+        return Ok(());
+    }
+    let original = unsafe { GetPriorityClass(*process) };
+    if original == 0 {
+        return Err("Game CPU priority: the current priority could not be read.".to_owned());
+    }
+    if ![
+        IDLE_PRIORITY_CLASS.0,
+        BELOW_NORMAL_PRIORITY_CLASS.0,
+        NORMAL_PRIORITY_CLASS.0,
+    ]
+    .contains(&original)
+    {
+        return Ok(());
+    }
+    let path = gui::recovery_file(PRIORITY_FILE)
+        .ok_or("Game CPU priority: the recovery folder is unavailable.")?;
+    gui::write_recovery(
+        &path,
+        &format!("{} {} {original}", identity.pid, identity.created),
+    )?;
+    if let Err(error) = unsafe { SetPriorityClass(*process, ABOVE_NORMAL_PRIORITY_CLASS) } {
+        let _ = fs::remove_file(path);
+        return Err(format!("Game CPU priority: {error}"));
+    }
+    Ok(())
+}
+
+pub(crate) fn release_priority() -> Result<(), String> {
+    restore_record(PRIORITY_FILE, |text| {
+        let mut fields = text.split_whitespace();
+        let malformed = || "Game CPU priority: invalid recovery record.".to_owned();
+        let pid = fields
+            .next()
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(malformed)?;
+        let created = fields
+            .next()
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(malformed)?;
+        let original = fields
+            .next()
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(malformed)?;
+        if ![
+            IDLE_PRIORITY_CLASS.0,
+            BELOW_NORMAL_PRIORITY_CLASS.0,
+            NORMAL_PRIORITY_CLASS.0,
+        ]
+        .contains(&original)
+        {
+            return Err(malformed());
+        }
+        let identity = ProcessIdentity { pid, created };
+        let process = match unsafe {
+            OpenProcess(
+                PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                pid,
+            )
+        } {
+            Ok(process) => unsafe { Owned::new(process) },
+            Err(error) if error.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Ok(()),
+            Err(error) => return Err(format!("Could not restore game CPU priority: {error}")),
+        };
+        if ProcessIdentity::from_handle(pid, *process) != Some(identity) {
+            return Ok(());
+        }
+        match unsafe { GetPriorityClass(*process) } {
+            0 => Err("Could not read the game’s priority during restore.".to_owned()),
+            current if current == ABOVE_NORMAL_PRIORITY_CLASS.0 => {
+                unsafe { SetPriorityClass(*process, PROCESS_CREATION_FLAGS(original)) }
+                    .map_err(|error| format!("Could not restore game CPU priority: {error}"))
+            }
+            // A priority changed by the user or game since then stays in effect.
+            _ => Ok(()),
+        }
+    })
+}
+
+pub(crate) fn release_power() -> Result<(), String> {
+    restore_record(POWER_FILE, |text| {
+        let mut fields = text.split_whitespace();
+        let original = fields
+            .next()
+            .and_then(decode)
+            .ok_or("Invalid power plan recovery record.")?;
+        let current = active_scheme().ok_or("Could not read the power plan during restore.")?;
+        let unchanged = match fields.next() {
+            Some(applied) => decode(applied) == Some(current),
+            // Older releases recorded only the original plan.
+            None => current == HIGH || current == ULTIMATE,
+        };
+        if unchanged
+            && unsafe { PowerSetActiveScheme(None, Some(ptr::from_ref(&original))) }
+                != ERROR_SUCCESS
+        {
+            return Err("Windows could not restore the original power plan.".to_owned());
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn release() -> Result<(), String> {
+    let priority = release_priority();
+    priority.and(release_power())
+}
+
+fn restore_record(
+    name: &str,
+    restore: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    let Some(path) = gui::recovery_file(name) else {
+        return Ok(());
     };
-    let raised = unsafe { SetPriorityClass(process, HIGH_PRIORITY_CLASS) }.is_ok();
-    let state = PROCESS_POWER_THROTTLING_STATE {
-        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
-            | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
-        StateMask: 0,
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("Could not read {name}: {error}")),
     };
-    // Not on every Windows build; the priority above is what matters.
-    let _ = unsafe {
-        SetProcessInformation(
-            process,
-            ProcessPowerThrottling,
-            ptr::from_ref(&state).cast::<c_void>(),
-            size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
-        )
-    };
-    // The graphics scheduler serves the game's GPU work before other programs'.
-    // ponytail: High disk priority is refused without administrator rights, so
-    // it is not tried.
-    let _ = unsafe { D3DKMTSetProcessSchedulingPriorityClass(process, GPU_PRIORITY_HIGH) };
-    let _ = unsafe { CloseHandle(process) };
-    raised
+    restore(&text)?;
+    fs::remove_file(path).map_err(|error| format!("Could not clear {name}: {error}"))
 }
 
 fn active_scheme() -> Option<GUID> {
-    let mut scheme: *mut GUID = ptr::null_mut();
+    let mut scheme = ptr::null_mut();
     if unsafe { PowerGetActiveScheme(None, &mut scheme) } != ERROR_SUCCESS || scheme.is_null() {
         return None;
     }
@@ -178,24 +214,13 @@ fn decode(text: &str) -> Option<GUID> {
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::System::Threading::{
-        GetCurrentProcess, GetCurrentProcessId, GetPriorityClass,
-    };
-
     use super::*;
 
     #[test]
-    fn power_plans_round_trip_and_a_process_can_be_raised() {
+    fn power_plans_round_trip() {
         assert_eq!(decode(&encode(HIGH)), Some(HIGH));
         assert_eq!(decode(&encode(ULTIMATE)), Some(ULTIMATE));
         assert_eq!(decode("not a guid"), None);
         assert!(active_scheme().is_some());
-
-        // Safe to try on the test process itself.
-        assert!(boost_process(unsafe { GetCurrentProcessId() }));
-        assert_eq!(
-            unsafe { GetPriorityClass(GetCurrentProcess()) },
-            HIGH_PRIORITY_CLASS.0
-        );
     }
 }

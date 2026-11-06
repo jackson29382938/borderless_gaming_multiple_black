@@ -60,7 +60,7 @@ Gaming Mode can:
 - start a saved game, or take over one that is already open, and make its window borderless on that monitor
 - return to Desktop Mode by itself when that game quits
 - switch Windows to a chosen audio output device, then restore the previous output in Desktop Mode
-- give the game high CPU and GPU priority, free memory from other programs and use the High Performance power plan (see [Game performance](#game-performance))
+- boost the game’s CPU priority, optionally freeze other apps and choose High Performance on AC (see [Game performance](#game-performance))
 - auto-hide the taskbar
 - hide desktop icons
 - replace the wallpaper with solid black
@@ -75,7 +75,7 @@ covers.
 The window has two columns. The left one holds the game profile and Gaming Mode
 options. The right one holds **Other apps**, with buttons that act on the
 spot, in either mode, without starting Gaming Mode or a game: **Freeze other
-apps**, **Quit other apps** and **Free up memory**, plus a **Keep open when quitting** list of the
+apps**, **Quit other apps** and **Free up memory**, plus a **Keep open** list of the
 running apps to spare (see [Freeze or quit other apps](#freeze-or-quit-other-apps)).
 Below them are [Screen resolution](#screen-resolution) and **Application behavior**.
 
@@ -183,92 +183,46 @@ while a mode is on. The app's own window is left alone.
 
 ### Freeze or quit other apps
 
-Both buttons work the moment you press them, in Desktop Mode or Gaming Mode.
+**Freeze other apps**, **Quit other apps** and **Free up memory** work in either
+mode. They protect the game, its launcher and verified related processes. For
+example, a profile for MXGP26's launcher protects the separate process that owns
+the game window. If the app cannot verify a game, it asks you to choose the
+running game or confirm that no game is running.
 
-**Your game is never touched**, even when the profile points at a launcher and the
-game that actually runs is a different program. Freeze, Quit and Free up memory
-all spare:
-
-- the game Gaming Mode is following, and the selected profile's program
-- every program running from the same install folder as the selected program
-  (for example `MXGP26.exe` is a launcher and `MXGP26-Win64-Shipping.exe` is the
-  game, in a subfolder), but never a whole drive
-- everything those programs start, however deep
-- any program working the graphics card hard (over 20% for a third of a second),
-  which catches a game that is not selected at all
-
-- **Freeze other apps** pauses every other app that has a window and keeps its
-  memory, plus a short list of windowless programs that compete with a game for
-  the disk, network and processor: cloud sync (OneDrive, Dropbox, Google Drive,
-  iCloud, MEGA, Nextcloud, Syncthing), Adobe Creative Cloud helpers, updaters,
-  Phone Link and animated wallpapers (Wallpaper Engine, Rainmeter). The button
-  becomes **Resume frozen apps**; frozen apps also resume when
-  Desktop Mode returns, when the app quits, and at the next start after a crash
-  (a list of what was frozen is kept on disk). Gaming Mode no longer freezes
-  anything by itself. The list is curated, not benchmarked, and a frozen sync
-  client simply catches up afterwards. Some multiplayer games and anti-cheat
-  tools dislike other programs being paused, so resume before you play online
-  if that matters.
-- **Quit other apps** asks every other app to close, as its own close button
-  would: ordinary apps, File Explorer folder windows, Store apps such as
-  Settings and apps on other virtual desktops. It waits up to five seconds and
-  then lists what is still open. Game launchers, voice chat, capture and overlay
-  tools, music apps, Windows system apps and your game are always spared. An app
-  with unsaved work asks first, and one that hides in the tray when closed stays
-  open, so it is named in the result. Programs in the **force-close list** (by
-  default PulseSecure, Grok Bot, SystemSettings and Taskmgr, edited under **Keep
-  open when quitting**) are ended outright after about two seconds if they are
-  still running. With all displays selected, it also closes the extra virtual
-  desktops, so every window ends up on the one that remains. Quitting cannot be
-  undone.
-- **Keep open when quitting** lists the apps that **Quit other apps** would close;
-  tick the ones to spare (press **Refresh** after opening something new). When
-  any are ticked the button reads **Quit all but kept**. The choice is saved, and
-  it only applies to quitting, not to freezing.
-
-With **Only affect the chosen monitor**, an app is touched only when every one
-of its windows is on that monitor; an app with a window elsewhere is left alone,
-since a process cannot be frozen or closed for one display alone. Windows
-itself, launchers (Steam, Epic, EA, Ubisoft, Battle.net, GOG), voice chat,
-capture and overlay tools, and your game are never touched. Only apps open at
-the moment of the press are affected, and other virtual desktops are ignored.
+- **Keep open** applies to both Freeze and Quit. Select the apps you want to keep
+  and use **Refresh** to see newly opened apps. Saved entries remain visible
+  while the app is closed. Windows essentials are protected automatically.
+- **Freeze other apps** pauses eligible user apps and recognized background
+  helpers. **Resume frozen apps** thaws them. Desktop Mode and startup recovery
+  also resume apps recorded by Borderless Gaming.
+- **Quit other apps** sends the same close request as a window's close button.
+  Apps can ask you to save, decline to close, or keep running in the tray. The
+  result lists apps still open and recognized apps with no closeable window.
+  Virtual desktops stay in place.
+- **Only affect the chosen monitor** limits Freeze and Quit to that display.
+  An app with windows on another display stays open, as do windowless helpers
+  whose display cannot be determined.
 
 ### Game performance
 
-**Maximize game performance** (on by default, in the Gaming Mode options) does
-five things when Gaming Mode turns on:
+- **Boost game CPU priority** temporarily raises the verified game process to
+  Above normal. The previous priority is restored if the game is still running
+  when you leave Gaming Mode.
+- **Auto-freeze other apps** is off by default. Turn it on per profile to freeze
+  eligible apps once the game window is verified. It uses the same **Keep open**
+  rules and resumes apps when the game exits or Desktop Mode returns.
+- **High Performance on AC** is off by default. It uses the High Performance
+  power plan while a verified game is running on external power. The original
+  plan is restored on battery power or when the session ends.
+- **Free up memory** is a manual action. It trims eligible apps' working sets,
+  which can make those apps slower to respond when they need the memory again.
 
-- raises the game's CPU priority to High, now and again every few seconds so
-  helper processes it starts later are covered too (Real-time is avoided on
-  purpose: it can freeze the mouse, keyboard and audio)
-- gives the game High priority with the graphics scheduler, so Windows serves
-  its GPU work before other programs'
-- opts the game out of Windows' efficiency throttling and timer-resolution limit
-- frees memory from the other programs (see below)
-- switches Windows to the High Performance power plan (or Ultimate Performance,
-  if you have added it)
-
-The power plan you had is written to disk first, and comes back when Desktop Mode
-returns, when the app quits, and at the next start after a crash. A plan you
-choose yourself in the meantime is left alone. The priorities stay High until the
-game closes. It uses more power on a laptop, and the gain is usually small; the
-bigger wins are usually **Freeze other apps** and **Quit other apps**.
-
-**Free up memory** (a button under Freeze and Quit, also run when Gaming Mode
-turns on) asks Windows to take back the memory that every other program is not
-using right now, and reports how much is ready for the game before and after.
-Nothing is closed and nothing is lost: a trimmed program loads what it needs
-again from disk, so it can be a little slow for a moment when you switch back to
-it. Launchers, voice chat, capture and overlay tools, Windows system apps and
-the game are skipped. It only helps when memory is tight; with plenty
-free it changes little, and the number right after can read low because Windows
-counts trimmed memory a moment later.
-
-What it cannot do: the graphics card's own memory (VRAM) cannot be cleared from
-outside, and no tool can honestly claim to. What frees it is closing the
-programs that use it, which is what **Quit other apps** does. Purging Windows'
-standby memory and giving the game High disk priority both need administrator
-rights, so they are not attempted.
+A software screen area retains the monitor's active resolution and refresh
+rate. When Gaming Mode changes the driver resolution, it retains the refresh
+rate if the driver supports it at that resolution. Otherwise, it uses the
+highest validated rate. Desktop Mode restores the prior resolution and refresh
+rate. Graphics quality, rendering scale and the frame cap stay under the
+game's control.
 
 ### Two modes. One purple button.
 
@@ -279,8 +233,8 @@ rights, so they are not attempted.
 | **Taskbar**    | Original setting restored      | Auto-hide when selected; **Show taskbar** reveals it for a while |
 | **Desktop**    | Icons and wallpaper restored   | Selected cleanup actions      |
 | **Primary display** | Original primary restored | Chosen monitor                |
-| **Other apps** | Running normally               | Frozen or quit by the buttons |
-| **Game performance** | Normal power plan        | High CPU and GPU priority, memory freed, High Performance power plan |
+| **Other apps** | Running normally               | Manual Freeze or Quit, optional auto-freeze |
+| **Game performance** | Normal power plan        | Optional CPU priority boost and AC power plan |
 
 ### Stays out of your way
 

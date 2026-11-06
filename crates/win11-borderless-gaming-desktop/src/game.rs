@@ -1,44 +1,51 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::{OsString, c_void},
-    mem::size_of,
+    mem::{offset_of, size_of},
     os::windows::{ffi::OsStringExt, io::AsRawHandle},
     path::{Path, PathBuf},
     process::{Child, Command},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU32, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
 
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, E_ACCESSDENIED, HANDLE, HWND, LPARAM, RECT},
+        Foundation::{
+            CloseHandle, E_ACCESSDENIED, ERROR_MORE_DATA, FILETIME, HANDLE, HWND, LPARAM, RECT,
+        },
         Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
         System::Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
             TH32CS_SNAPPROCESS,
         },
         System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
-            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_LIMIT_INFORMATION,
+            AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+            JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+            JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
-            JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+            JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
+            QueryInformationJobObject, SetInformationJobObject,
         },
         System::Threading::{
-            AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, INFINITE, OpenProcess,
-            PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-            QueryFullProcessImageNameW, WaitForSingleObject,
+            AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, GetProcessTimes, INFINITE,
+            OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
         },
         UI::WindowsAndMessaging::{
             EnumChildWindows, EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
             GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
-            GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
-            IsIconic, IsWindow, IsWindowVisible, IsZoomed, SW_RESTORE, SWP_FRAMECHANGED,
-            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-            SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow,
-            SwitchToThisWindow, WINDOWPLACEMENT, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE,
-            WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE,
-            WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+            GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic,
+            IsWindow, IsWindowVisible, IsZoomed, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
+            SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, SwitchToThisWindow,
+            WINDOWPLACEMENT, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME,
+            WS_EX_STATICEDGE, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+            WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
         },
     },
     core::{BOOL, PCWSTR, PWSTR},
@@ -46,14 +53,239 @@ use windows::{
 
 use crate::display::Bounds;
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct ProcessIdentity {
+    pub pid: u32,
+    pub created: u64,
+}
+
+impl ProcessIdentity {
+    pub(crate) fn read(pid: u32) -> Option<Self> {
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+        let identity = Self::from_handle(pid, process);
+        let _ = unsafe { CloseHandle(process) };
+        identity
+    }
+
+    pub(crate) fn from_handle(pid: u32, process: HANDLE) -> Option<Self> {
+        let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+        unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) }
+            .ok()?;
+        if exited.dwHighDateTime != 0 || exited.dwLowDateTime != 0 {
+            return None;
+        }
+        Some(Self {
+            pid,
+            created: u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime),
+        })
+    }
+}
+
+/// The game family shared by cleanup and performance tuning. Remember verified
+/// children so an exiting launcher does not orphan a still-running game.
+#[derive(Clone, Default)]
+pub(crate) struct Session {
+    exe: Option<PathBuf>,
+    handoff: Option<PathBuf>,
+    manual_exe: Option<PathBuf>,
+    job: Option<Arc<Job>>,
+    known: Arc<Mutex<HashSet<ProcessIdentity>>>,
+}
+
+pub(crate) struct GameProcesses {
+    pub protected: HashSet<ProcessIdentity>,
+    pub window_owner: Option<ProcessIdentity>,
+}
+
+impl Session {
+    pub(crate) fn new(
+        exe: Option<PathBuf>,
+        root: Option<ProcessIdentity>,
+        job: Option<Arc<Job>>,
+    ) -> Self {
+        let handoff = exe.as_deref().and_then(unreal_launcher_target);
+        Self {
+            exe,
+            handoff,
+            manual_exe: None,
+            job,
+            known: Arc::new(Mutex::new(root.into_iter().collect())),
+        }
+    }
+
+    pub(crate) fn with_manual_app(mut self, exe: PathBuf) -> Self {
+        self.manual_exe = Some(exe);
+        self
+    }
+
+    pub(crate) fn resolve(&self) -> GameProcesses {
+        let own = unsafe { GetCurrentProcessId() };
+        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        let processes = processes();
+        let job_pids = self.job.as_ref().and_then(|job| job.process_ids());
+        let mut family = HashMap::new();
+        for &(pid, _, ref name) in &processes {
+            if pid == own {
+                continue;
+            }
+            let paths = [
+                self.exe.as_deref(),
+                self.handoff.as_deref(),
+                self.manual_exe.as_deref(),
+            ];
+            let matches_name = |exe: &&Path| {
+                exe.file_name()
+                    .is_some_and(|file| file.eq_ignore_ascii_case(name))
+            };
+            let matching_paths = paths.into_iter().flatten().filter(matches_name);
+            let may_be_in_job =
+                self.job.is_some() && job_pids.as_ref().is_none_or(|pids| pids.contains(&pid));
+            if !may_be_in_job
+                && matching_paths.clone().next().is_none()
+                && !known.iter().any(|identity| identity.pid == pid)
+            {
+                continue;
+            }
+            let Ok(process) =
+                (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+            else {
+                continue;
+            };
+            let process = unsafe { windows::core::Owned::new(process) };
+            let Some(identity) = ProcessIdentity::from_handle(pid, *process) else {
+                continue;
+            };
+            if known.contains(&identity)
+                || may_be_in_job
+                    && self
+                        .job
+                        .as_ref()
+                        .is_some_and(|job| job.contains_process(*process))
+                || matching_paths.clone().next().is_some()
+                    && process_path_from_handle(*process).is_some_and(|path| {
+                        matching_paths.into_iter().any(|exe| same_path(&path, exe))
+                    })
+            {
+                family.insert(pid, identity);
+            }
+        }
+        expand_children(&mut family, &processes, ProcessIdentity::read);
+        *known = family.values().copied().collect();
+
+        let window_owner = top_level_windows()
+            .into_iter()
+            .filter(|window| {
+                family.contains_key(&window.pid)
+                    && is_app_window(window.hwnd)
+                    && !window_title(window.hwnd).is_empty()
+                    && window.area > 0
+            })
+            .filter(|window| {
+                self.handoff.is_none()
+                    || !self.exe.as_deref().is_some_and(|exe| {
+                        process_path(window.pid).is_some_and(|path| same_path(&path, exe))
+                    })
+            })
+            .max_by_key(|window| {
+                let path = process_path(window.pid);
+                let exact = |exe: Option<&Path>| {
+                    exe.is_some_and(|exe| path.as_deref().is_some_and(|path| same_path(path, exe)))
+                };
+                (
+                    exact(self.manual_exe.as_deref()),
+                    exact(self.handoff.as_deref()),
+                    window.area,
+                )
+            })
+            .and_then(|window| family.get(&window.pid).copied())
+            .filter(|identity| ProcessIdentity::read(identity.pid) == Some(*identity));
+
+        // Protect verified ancestors (for example a store launcher), without
+        // treating everything that launcher ever started as part of this game.
+        let mut protected = family.clone();
+        let parents: HashMap<_, _> = processes
+            .iter()
+            .map(|&(pid, parent, _)| (pid, parent))
+            .collect();
+        for identity in family.values() {
+            let mut child = *identity;
+            while let Some(parent) = parents
+                .get(&child.pid)
+                .copied()
+                .filter(|&pid| pid != 0 && pid != own)
+            {
+                let Some(identity) =
+                    ProcessIdentity::read(parent).filter(|parent| parent.created < child.created)
+                else {
+                    break;
+                };
+                if protected.contains_key(&parent) {
+                    break;
+                }
+                protected.insert(parent, identity);
+                child = identity;
+            }
+        }
+        GameProcesses {
+            protected: protected.into_values().collect(),
+            window_owner,
+        }
+    }
+}
+
+fn expand_children(
+    family: &mut HashMap<u32, ProcessIdentity>,
+    processes: &[(u32, u32, String)],
+    identify: impl Fn(u32) -> Option<ProcessIdentity>,
+) {
+    while processes.iter().any(|&(pid, parent, _)| {
+        !family.contains_key(&pid)
+            && family.get(&parent).copied().is_some_and(|parent| {
+                identify(pid).is_some_and(|child| {
+                    child.created > parent.created && family.insert(pid, child).is_none()
+                })
+            })
+    }) {}
+}
+
+pub(crate) fn kept_families(keep: &[String]) -> HashSet<ProcessIdentity> {
+    if keep.is_empty() {
+        return HashSet::new();
+    }
+    let processes = processes();
+    let mut family = HashMap::new();
+    for &(pid, _, ref name) in &processes {
+        let matches: Vec<_> = keep
+            .iter()
+            .map(Path::new)
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|file| file.eq_ignore_ascii_case(name))
+            })
+            .collect();
+        if matches.is_empty() {
+            continue;
+        }
+        let Some(identity) = ProcessIdentity::read(pid) else {
+            continue;
+        };
+        if process_path(pid).is_some_and(|path| matches.iter().any(|kept| same_path(kept, &path)))
+            && ProcessIdentity::read(pid) == Some(identity)
+        {
+            family.insert(pid, identity);
+        }
+    }
+    expand_children(&mut family, &processes, ProcessIdentity::read);
+    family.into_values().collect()
+}
+
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const POLL_ATTEMPTS: u32 = 60;
 
-/// How often, and for how long, a game's window is checked after it is placed.
-/// Many games put their title bar or old size back once they finish loading.
+/// Games can put their frame or old size back when loading a new scene.
 const GUARD_INTERVAL: Duration = Duration::from_millis(500);
-const GUARD_ATTEMPTS: u32 = 120;
-/// A game that keeps undoing the placement is left alone after this many fixes.
+const STARTUP_GUARD_TIME: Duration = Duration::from_secs(60);
+/// Stop retrying if this many consecutive attempts fail to hold the placement.
 const GUARD_FIXES: u32 = 8;
 
 /// Counts placements, so the thread guarding an earlier one stops as soon as the
@@ -174,6 +406,64 @@ impl Job {
         unsafe { AssignProcessToJobObject(self.handle(), HANDLE(child.as_raw_handle())) }
     }
 
+    fn contains(&self, pid: u32) -> bool {
+        let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+        else {
+            return false;
+        };
+        let member = self.contains_process(process);
+        let _ = unsafe { CloseHandle(process) };
+        member
+    }
+
+    fn contains_process(&self, process: HANDLE) -> bool {
+        let mut member = BOOL::default();
+        unsafe { IsProcessInJob(process, Some(self.handle()), &mut member) }.is_ok()
+            && member.as_bool()
+    }
+
+    fn process_ids(&self) -> Option<HashSet<u32>> {
+        const HEADER: usize =
+            offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList) / size_of::<usize>();
+        let mut words = vec![0_usize; HEADER + 16];
+        loop {
+            let size = u32::try_from(size_of_val(words.as_slice())).ok()?;
+            let result = unsafe {
+                QueryInformationJobObject(
+                    Some(self.handle()),
+                    JobObjectBasicProcessIdList,
+                    words.as_mut_ptr().cast(),
+                    size,
+                    None,
+                )
+            };
+            // The job API supplies a header and a variable-length, pointer-aligned PID list.
+            let header = unsafe { &*words.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() };
+            match result {
+                Ok(()) => {
+                    if header.NumberOfAssignedProcesses > header.NumberOfProcessIdsInList {
+                        return None;
+                    }
+                    let count = header.NumberOfProcessIdsInList as usize;
+                    return Some(
+                        words
+                            .get(HEADER..HEADER + count)?
+                            .iter()
+                            .map(|&pid| pid as u32)
+                            .collect(),
+                    );
+                }
+                Err(error)
+                    if error.code() == ERROR_MORE_DATA.to_hresult() && words.len() < 4096 =>
+                {
+                    let required = (header.NumberOfAssignedProcesses as usize).min(4096);
+                    words.resize((words.len() * 2).max(HEADER + required), 0);
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
     /// True while any process in the job runs; a failed query counts as running
     /// so a hiccup never ends Gaming Mode under a live game.
     fn is_running(&self) -> bool {
@@ -200,23 +490,35 @@ impl Drop for Job {
 /// The process a mode switch is following.
 pub struct Started {
     pub pid: u32,
+    pub(crate) root: Option<ProcessIdentity>,
     /// The app was already running and was adopted rather than launched.
     pub adopted: bool,
     pub undo: Option<Undo>,
     /// Set for a launched game, so processes it hands off to are followed too.
-    pub job: Option<Job>,
+    pub job: Option<Arc<Job>>,
     /// Something the user should know, e.g. the window could not be placed.
     pub warning: Option<String>,
 }
 
-/// Adopts `exe` if it is already running, otherwise launches it. When `area` is
+#[derive(Clone, Copy)]
+pub struct WindowTarget {
+    pub bounds: Bounds,
+    /// A software screen area should hold the game through later scene changes.
+    pub keep_in_area: bool,
+}
+
+/// Adopts `exe` if it is already running, otherwise launches it. When `target` is
 /// given the window is made borderless on that rectangle.
-pub fn start(exe: &Path, area: Option<Bounds>) -> Result<Started, String> {
-    if let Some(window) = running_instance(exe) {
-        let (undo, warning) = match area {
-            Some(area) => {
+pub fn start(exe: &Path, target: Option<WindowTarget>) -> Result<Started, String> {
+    let placement_id = PLACEMENT.fetch_add(1, Ordering::SeqCst) + 1;
+    let handoff = unreal_launcher_target(exe);
+    let running = handoff.as_deref().and_then(running_instance);
+    if let Some(window) = running.or_else(|| running_instance(exe)) {
+        let (undo, warning) = match target {
+            Some(target) => {
                 let undo = Undo::capture(window.hwnd);
-                (Some(undo), place(window.hwnd, area).err().map(warn))
+                let warning = place(&window, target, placement_id).err().map(warn);
+                (Some(undo), warning)
             }
             None => {
                 bring_to_front(window.hwnd);
@@ -225,6 +527,7 @@ pub fn start(exe: &Path, area: Option<Bounds>) -> Result<Started, String> {
         };
         return Ok(Started {
             pid: window.pid,
+            root: ProcessIdentity::read(window.pid),
             adopted: true,
             undo,
             job: None,
@@ -234,13 +537,20 @@ pub fn start(exe: &Path, area: Option<Bounds>) -> Result<Started, String> {
     // Running with no visible window (still loading, in the tray, on another
     // desktop): follow it rather than start a second copy, and place its window
     // once one shows up.
-    if let Some(pid) = running_root(exe) {
-        if let Some(area) = area {
+    if let Some(pid) = handoff
+        .as_deref()
+        .and_then(running_root)
+        .or_else(|| running_root(exe))
+    {
+        if let Some(target) = target {
             let exe = exe.to_path_buf();
-            thread::spawn(move || place_window(pid, &exe, area));
+            thread::spawn(move || {
+                place_window(pid, &exe, handoff.as_deref(), None, target, placement_id);
+            });
         }
         return Ok(Started {
             pid,
+            root: ProcessIdentity::read(pid),
             adopted: true,
             undo: None,
             job: None,
@@ -252,19 +562,37 @@ pub fn start(exe: &Path, area: Option<Bounds>) -> Result<Started, String> {
     if let Some(dir) = exe.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         command.current_dir(dir);
     }
+    if let Some(target) = target.filter(|target| target.keep_in_area)
+        && (handoff.is_some() || is_unreal_shipping_exe(exe))
+    {
+        command.args(windowed_launch_args(target.bounds));
+    }
     let child = command
         .spawn()
         .map_err(|error| format!("Could not start {}: {error}", exe.display()))?;
     let pid = child.id();
     // ponytail: joined just after spawn, so a stub's first instants go untracked;
     // CREATE_SUSPENDED would close that gap if a launcher ever races it.
-    let job = Job::create().filter(|job| job.assign(&child).is_ok());
-    if let Some(area) = area {
+    let job = Job::create()
+        .filter(|job| job.assign(&child).is_ok())
+        .map(Arc::new);
+    if let Some(target) = target {
         let exe = exe.to_path_buf();
-        thread::spawn(move || place_window(pid, &exe, area));
+        let job = job.clone();
+        thread::spawn(move || {
+            place_window(
+                pid,
+                &exe,
+                handoff.as_deref(),
+                job.as_deref(),
+                target,
+                placement_id,
+            );
+        });
     }
     Ok(Started {
         pid,
+        root: ProcessIdentity::from_handle(pid, HANDLE(child.as_raw_handle())),
         adopted: false,
         undo: None,
         job,
@@ -272,11 +600,48 @@ pub fn start(exe: &Path, area: Option<Bounds>) -> Result<Started, String> {
     })
 }
 
+/// Resolves the shipping executable next to a standard Unreal root launcher.
+fn unreal_launcher_target(exe: &Path) -> Option<PathBuf> {
+    let stem = exe.file_stem()?.to_str()?;
+    let dir = exe.parent()?;
+    let shipping = dir
+        .join(stem)
+        .join("Binaries")
+        .join("Win64")
+        .join(format!("{stem}-Win64-Shipping.exe"));
+    shipping.is_file().then_some(shipping)
+}
+
+fn is_unreal_shipping_exe(exe: &Path) -> bool {
+    exe.file_stem().is_some_and(|stem| {
+        stem.to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with("-win64-shipping")
+    }) && exe
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name.eq_ignore_ascii_case("Win64"))
+        && exe
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .is_some_and(|name| name.eq_ignore_ascii_case("Binaries"))
+}
+
+fn windowed_launch_args(bounds: Bounds) -> [String; 4] {
+    [
+        "-windowed".to_owned(),
+        "-ForceRes".to_owned(),
+        format!("-ResX={}", bounds.width),
+        format!("-ResY={}", bounds.height),
+    ]
+}
+
 /// Calls `on_exit` once process `pid` (and, with a `job`, everything it started)
 /// has been running at least `grace` and quits.
 pub fn watch(
     pid: u32,
-    job: Option<Job>,
+    job: Option<Arc<Job>>,
     grace: Duration,
     on_exit: impl FnOnce() + Send + 'static,
 ) -> Result<(), String> {
@@ -344,7 +709,7 @@ pub(crate) struct Window {
     pub(crate) pid: u32,
     area: i64,
     /// Hidden by the shell: on another virtual desktop or a suspended Store app.
-    cloaked: bool,
+    pub(crate) cloaked: bool,
 }
 
 unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -449,6 +814,12 @@ pub(crate) fn window_title(hwnd: HWND) -> String {
 
 pub(crate) fn process_path(pid: u32) -> Option<PathBuf> {
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let path = process_path_from_handle(process);
+    let _ = unsafe { CloseHandle(process) };
+    path
+}
+
+pub(crate) fn process_path_from_handle(process: HANDLE) -> Option<PathBuf> {
     let mut buffer = [0_u16; 1024];
     let mut len = buffer.len() as u32;
     let result = unsafe {
@@ -459,7 +830,6 @@ pub(crate) fn process_path(pid: u32) -> Option<PathBuf> {
             &mut len,
         )
     };
-    let _ = unsafe { CloseHandle(process) };
     result.ok()?;
     Some(PathBuf::from(OsString::from_wide(&buffer[..len as usize])))
 }
@@ -542,39 +912,60 @@ fn running_root(exe: &Path) -> Option<u32> {
         .map(|&(pid, _)| pid)
 }
 
-// ponytail: finds the window by the started PID, then by exe path, so a game that
-// restarts itself is still found; a launcher stub that hands off to a different exe is
-// not. Elevated games cannot be moved (UIPI), which is reported only when adopted.
-fn place_window(pid: u32, exe: &Path, bounds: Bounds) {
+fn place_window(
+    pid: u32,
+    exe: &Path,
+    shipping: Option<&Path>,
+    job: Option<&Job>,
+    target: WindowTarget,
+    placement_id: u32,
+) {
     let mut previous = None;
     for _ in 0..POLL_ATTEMPTS {
         thread::sleep(POLL_INTERVAL);
-        let found = find_window(pid).or_else(|| running_instance(exe).map(|window| window.hwnd));
-        // The same window on two polls in a row means it is past its splash screen.
-        if found.is_some() && found == previous {
-            if let Some(hwnd) = found {
-                let _ = place(hwnd, bounds);
-            }
+        if PLACEMENT.load(Ordering::SeqCst) != placement_id {
             return;
         }
-        previous = found;
+        let found = shipping
+            .and_then(running_instance)
+            .or_else(|| find_window(pid, job))
+            .or_else(|| running_instance(exe));
+        // Wait for the same window on two consecutive polls before placing it.
+        let identity = found.as_ref().map(|window| (window.hwnd, window.pid));
+        if let Some(window) = found
+            && identity == previous
+        {
+            let _ = place(&window, target, placement_id);
+            return;
+        }
+        previous = identity;
     }
 }
 
-fn find_window(pid: u32) -> Option<HWND> {
+fn find_window(pid: u32, job: Option<&Job>) -> Option<Window> {
+    let mut members = HashMap::new();
     top_level_windows()
         .into_iter()
-        .filter(|window| window.pid == pid)
+        .filter(|window| {
+            window.pid == pid
+                || job.is_some_and(|job| {
+                    *members
+                        .entry(window.pid)
+                        .or_insert_with(|| job.contains(window.pid))
+                })
+        })
         .max_by_key(|window| (is_app_window(window.hwnd), window.area))
-        .map(|window| window.hwnd)
 }
 
-/// Makes a window borderless on `bounds`, raises it and keeps it there.
-fn place(hwnd: HWND, bounds: Bounds) -> windows::core::Result<()> {
-    let placed = make_borderless(hwnd, bounds);
-    bring_to_front(hwnd);
+/// Makes a window borderless, raises it and keeps it in the target area.
+fn place(window: &Window, target: WindowTarget, placement_id: u32) -> windows::core::Result<()> {
+    if PLACEMENT.load(Ordering::SeqCst) != placement_id {
+        return Ok(());
+    }
+    let placed = make_borderless(window.hwnd, target.bounds);
+    bring_to_front(window.hwnd);
     if placed.is_ok() {
-        guard(hwnd, bounds);
+        guard(window, target, placement_id);
     }
     placed
 }
@@ -599,34 +990,41 @@ fn is_placed(style: u32, rect: RECT, bounds: Bounds) -> bool {
         && near(rect.bottom - rect.top, bounds.height as i32)
 }
 
-/// Puts a placed window back on `bounds` whenever the game undoes it, for a
-/// while after the placement. A minimized window is left alone.
-fn guard(hwnd: HWND, bounds: Bounds) {
-    let id = PLACEMENT.fetch_add(1, Ordering::SeqCst) + 1;
+/// Keeps a software screen area for the session. A minimized window is left alone.
+fn guard(window: &Window, target: WindowTarget, placement_id: u32) {
     // HWND is not Send; the raw value is.
-    let raw = hwnd.0 as isize;
+    let raw = window.hwnd.0 as isize;
+    let pid = window.pid;
     thread::spawn(move || {
         let hwnd = HWND(raw as *mut c_void);
+        let started = Instant::now();
         let mut fixes = 0;
-        for _ in 0..GUARD_ATTEMPTS {
+        while target.keep_in_area || started.elapsed() < STARTUP_GUARD_TIME {
             thread::sleep(GUARD_INTERVAL);
-            if PLACEMENT.load(Ordering::SeqCst) != id || !unsafe { IsWindow(Some(hwnd)) }.as_bool()
-            {
+            if PLACEMENT.load(Ordering::SeqCst) != placement_id {
+                return;
+            }
+            let mut owner = 0;
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
+            if owner != pid {
                 return;
             }
             let mut rect = RECT::default();
             let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
             if unsafe { IsIconic(hwnd) }.as_bool()
                 || unsafe { GetWindowRect(hwnd, &mut rect) }.is_err()
-                || is_placed(style, rect, bounds)
             {
+                continue;
+            }
+            if is_placed(style, rect, target.bounds) {
+                fixes = 0;
                 continue;
             }
             if fixes == GUARD_FIXES {
                 return;
             }
             fixes += 1;
-            let _ = make_borderless(hwnd, bounds);
+            let _ = make_borderless(hwnd, target.bounds);
         }
     });
 }
@@ -675,12 +1073,12 @@ fn make_borderless(hwnd: HWND, bounds: Bounds) -> windows::core::Result<()> {
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (ex_style & !edges) as isize);
         SetWindowPos(
             hwnd,
-            Some(HWND_TOP),
+            None,
             bounds.x,
             bounds.y,
             bounds.width as i32,
             bounds.height as i32,
-            SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER,
         )
     }
 }
@@ -690,6 +1088,43 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
+
+    #[test]
+    fn game_ancestry_covers_late_children_but_rejects_a_reused_parent_pid() {
+        let identity = |pid, created| ProcessIdentity { pid, created };
+        let mut family = HashMap::from([(10, identity(10, 30))]);
+        let processes = [
+            (13, 12, String::new()),
+            (12, 10, String::new()),
+            (11, 10, String::new()),
+            (20, 2, String::new()),
+        ];
+        let all = HashMap::from([
+            (11, identity(11, 20)),
+            (12, identity(12, 40)),
+            (13, identity(13, 50)),
+            (20, identity(20, 60)),
+        ]);
+        expand_children(&mut family, &processes, |pid| all.get(&pid).copied());
+        assert_eq!(
+            family.keys().copied().collect::<HashSet<_>>(),
+            HashSet::from([10, 12, 13])
+        );
+    }
+
+    #[test]
+    fn unreal_launch_requests_the_screen_area_in_windowed_mode() {
+        let bounds = Bounds {
+            x: -3000,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        };
+        assert_eq!(
+            windowed_launch_args(bounds),
+            ["-windowed", "-ForceRes", "-ResX=2560", "-ResY=1440"]
+        );
+    }
 
     #[test]
     fn starting_a_missing_exe_reports_an_error() {
@@ -741,6 +1176,9 @@ mod tests {
         let exe = process_path(running.id()).unwrap();
 
         let started = start(&exe, None);
+        let identity = ProcessIdentity::read(running.id()).unwrap();
+        let session = Session::new(Some(exe), None, None);
+        assert!(session.resolve().protected.contains(&identity));
         let _ = running.kill();
         let _ = running.wait();
 
@@ -765,18 +1203,35 @@ mod tests {
     fn a_stub_that_hands_off_is_followed_until_its_child_quits() {
         // `start /b` leaves ping running after cmd itself has exited.
         let mut stub = Command::new("cmd")
-            .args(["/c", "start /b ping -n 5 127.0.0.1 > nul"])
+            .args([
+                "/c",
+                "ping -n 2 127.0.0.1 > nul & start /b ping -n 5 127.0.0.1 > nul",
+            ])
             .spawn()
             .unwrap();
         let job = Job::create()
             .filter(|job| job.assign(&stub).is_ok())
             .unwrap();
+        assert!(!job.contains(std::process::id()));
         let (sender, receiver) = mpsc::channel();
+        let job = Arc::new(job);
+        let placement_job = job.clone();
         watch(stub.id(), Some(job), Duration::ZERO, move || {
             let _ = sender.send(());
         })
         .unwrap();
         stub.wait().unwrap();
+        assert!(
+            processes()
+                .into_iter()
+                .any(|(pid, parent, _)| { parent == stub.id() && placement_job.contains(pid) })
+        );
+        let session = Session::new(None, None, Some(placement_job));
+        assert!(session.resolve().protected.iter().any(|identity| {
+            processes()
+                .iter()
+                .any(|&(pid, parent, _)| pid == identity.pid && parent == stub.id())
+        }));
         assert!(receiver.recv_timeout(Duration::from_millis(1500)).is_err());
         receiver.recv_timeout(Duration::from_secs(15)).unwrap();
     }

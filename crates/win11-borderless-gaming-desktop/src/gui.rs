@@ -163,8 +163,9 @@ struct FeatureChoices {
     screen_area: area::ScreenArea,
     // Minimizing, freezing and quitting apps leave other monitors alone.
     single_display: bool,
-    // Game priority and the High Performance power plan while Gaming Mode is on.
     boost_performance: bool,
+    auto_freeze: bool,
+    performance_power_on_ac: bool,
 }
 
 #[allow(clippy::derivable_impls)]
@@ -181,6 +182,8 @@ impl Default for FeatureChoices {
             screen_area: area::ScreenArea::default(),
             single_display: false,
             boost_performance: true,
+            auto_freeze: false,
+            performance_power_on_ac: false,
         }
     }
 }
@@ -247,6 +250,12 @@ impl PendingResolution {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct DriverRestore {
+    monitor_id: String,
+    mode: display::Mode,
+}
+
 /// One saved game: what to launch and the settings to launch it with.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -286,6 +295,7 @@ struct Settings {
     // Stable id of the primary monitor Gaming Mode replaced; restored on exit.
     primary_before_activation: Option<String>,
     pending_resolution: Option<PendingResolution>,
+    driver_restore: Option<DriverRestore>,
     #[serde(default, skip_serializing, rename = "pending_resolution_target")]
     legacy_pending_resolution_target: Option<Resolution>,
     sounds_enabled: bool,
@@ -297,10 +307,8 @@ struct Settings {
     // On: Gaming Mode puts the card's displays back and applies its own
     // resolution. Off: a display the card changed or saved keeps what the card set.
     gaming_overrides_screen_resolution: bool,
-    // Programs (by exe path) that "Quit other apps" leaves open.
+    // Keep the existing on-disk key for the shared Freeze and Quit exceptions.
     quit_keep: Vec<String>,
-    // Comma-separated programs Quit ends outright if they ignore a polite close.
-    quit_force: String,
     window_transparency: u8,
     tray_close_notice_acknowledged: bool,
 }
@@ -327,6 +335,7 @@ impl Default for Settings {
             output_before_activation: None,
             primary_before_activation: None,
             pending_resolution: None,
+            driver_restore: None,
             legacy_pending_resolution_target: None,
             sounds_enabled: true,
             startup_at_login: false,
@@ -334,7 +343,6 @@ impl Default for Settings {
             reset_resolution_on_quit: true,
             gaming_overrides_screen_resolution: true,
             quit_keep: Vec::new(),
-            quit_force: "PulseSecure, Grok Bot, SystemSettings, Taskmgr".to_owned(),
             window_transparency: 0,
             tray_close_notice_acknowledged: false,
         }
@@ -351,6 +359,7 @@ struct DurableModeState {
     output_before_activation: Option<OutputSnapshot>,
     primary_before_activation: Option<String>,
     pending_resolution: Option<PendingResolution>,
+    driver_restore: Option<DriverRestore>,
     #[serde(default, skip_serializing, rename = "pending_resolution_target")]
     legacy_pending_resolution_target: Option<Resolution>,
 }
@@ -365,6 +374,7 @@ impl Default for DurableModeState {
             output_before_activation: None,
             primary_before_activation: None,
             pending_resolution: None,
+            driver_restore: None,
             legacy_pending_resolution_target: None,
         }
     }
@@ -380,6 +390,7 @@ impl DurableModeState {
             output_before_activation: settings.output_before_activation.clone(),
             primary_before_activation: settings.primary_before_activation.clone(),
             pending_resolution: settings.pending_resolution,
+            driver_restore: settings.driver_restore.clone(),
             legacy_pending_resolution_target: None,
         }
     }
@@ -391,6 +402,7 @@ impl DurableModeState {
         settings.output_before_activation = self.output_before_activation.clone();
         settings.primary_before_activation = self.primary_before_activation.clone();
         settings.pending_resolution = self.pending_resolution;
+        settings.driver_restore = self.driver_restore.clone();
         settings.legacy_pending_resolution_target = None;
     }
 }
@@ -475,6 +487,14 @@ fn save_durable_mode_state_at(
 ) -> Result<(), String> {
     let serialized = ron::to_string(state)
         .map_err(|error| format!("Could not encode the mode recovery state: {error}"))?;
+    write_recovery_at(path, temporary_path, &serialized)
+}
+
+pub(crate) fn write_recovery(path: &Path, contents: &str) -> Result<(), String> {
+    write_recovery_at(path, &path.with_extension("tmp"), contents)
+}
+
+fn write_recovery_at(path: &Path, temporary_path: &Path, contents: &str) -> Result<(), String> {
     let mut file = OpenOptions::new()
         .create(true)
         .truncate(true)
@@ -486,7 +506,7 @@ fn save_durable_mode_state_at(
                 temporary_path.display()
             )
         })?;
-    file.write_all(serialized.as_bytes()).map_err(|error| {
+    file.write_all(contents.as_bytes()).map_err(|error| {
         format!(
             "Could not write the temporary mode-state file {}: {error}",
             temporary_path.display()
@@ -933,6 +953,13 @@ fn area_bounds(features: &FeatureChoices, monitor: &display::Monitor) -> Option<
         .then(|| features.screen_area.bounds(monitor.bounds))
 }
 
+#[derive(Clone, Copy)]
+enum CleanupAction {
+    Freeze,
+    Quit,
+    Trim,
+}
+
 struct GuiApp {
     settings: Settings,
     native_window: Option<HWND>,
@@ -965,6 +992,15 @@ struct GuiApp {
     game_exit_sender: mpsc::Sender<u32>,
     game_exits: Receiver<u32>,
     watched_pid: Option<u32>,
+    active_game: Option<game::Session>,
+    manual_game: Option<game::Session>,
+    cleanup_prompt: Option<(CleanupAction, Vec<game::RunningApp>)>,
+    next_boost_check: Instant,
+    auto_freeze_applied: bool,
+    observed_game: Option<game::ProcessIdentity>,
+    missing_game_polls: u8,
+    tuned_game: Option<game::ProcessIdentity>,
+    last_ac_status: Option<bool>,
     game_undo: Option<game::Undo>,
     // Held only while Gaming Mode is on, so a game can be left without alt-tabbing.
     exit_hotkey: Option<hotkey::ExitHotkey>,
@@ -981,8 +1017,8 @@ struct GuiApp {
     // The apps the "Quit other apps except" list offered the last time it was refreshed.
     quit_candidates: Vec<game::RunningApp>,
     // Quit waits for the apps to go on its own thread and reports back here.
-    quit_sender: mpsc::Sender<boost::QuitReport>,
-    quit_reports: Receiver<boost::QuitReport>,
+    quit_sender: mpsc::Sender<Result<boost::QuitReport, String>>,
+    quit_reports: Receiver<Result<boost::QuitReport, String>>,
     quit_running: bool,
 }
 
@@ -1065,8 +1101,12 @@ impl GuiApp {
         // switched; the covers died with the process. Boost is not re-applied
         // after a restart.
         area::release();
-        boost::resume_all();
-        perf::release();
+        if let Err(error) = boost::resume_all() {
+            errors.push(error);
+        }
+        if let Err(error) = perf::release() {
+            errors.push(error);
+        }
         let monitors = display::monitors();
         if gaming_mode
             && let Some(features) = &settings.active_mode_features
@@ -1134,6 +1174,15 @@ impl GuiApp {
             game_exit_sender,
             game_exits,
             watched_pid: None,
+            active_game: None,
+            manual_game: None,
+            cleanup_prompt: None,
+            next_boost_check: Instant::now(),
+            auto_freeze_applied: false,
+            observed_game: None,
+            missing_game_polls: 0,
+            tuned_game: None,
+            last_ac_status: None,
             game_undo: None,
             exit_hotkey: None,
             exit_hotkey_tried: false,
@@ -1192,8 +1241,17 @@ impl GuiApp {
         // Monitors the Screen resolution card changed go back first: Gaming Mode
         // records the live resolution as the one to restore. When the card has
         // priority they stay as the card set them.
+        let area_mode = self.settings.active_mode_features.as_ref().map_or_else(
+            || self.activation_changes_resolution && self.settings.features.uses_area(),
+            FeatureChoices::uses_area,
+        );
         if self.settings.gaming_overrides_screen_resolution {
-            self.reset_resolution_tool();
+            let preserve = if area_mode {
+                self.target_monitor().map(|monitor| monitor.id)
+            } else {
+                None
+            };
+            self.reset_resolution_tool_preserving_mode(preserve.as_deref());
         } else {
             self.end_resolution_trial(true);
         }
@@ -1205,9 +1263,13 @@ impl GuiApp {
             // Before the primary display and resolution go back: the area's
             // coordinates belong to the layout it was applied on.
             area::release();
-            boost::resume_all();
-            perf::release();
-            self.frozen_apps = 0;
+            match boost::resume_all() {
+                Ok(()) => self.frozen_apps = 0,
+                Err(error) => self.errors.push(error),
+            }
+            if let Err(error) = perf::release() {
+                self.errors.push(error);
+            }
         }
         let choices = if was_enabled {
             self.settings
@@ -1226,19 +1288,28 @@ impl GuiApp {
             let previous_pending_resolution = self.settings.pending_resolution;
             let previous_output_snapshot = self.settings.output_before_activation.clone();
             let previous_primary = self.settings.primary_before_activation.clone();
-            if choices.changes_driver_resolution() {
-                // The restore point is whatever the chosen monitor runs right now.
-                let device = self.target_monitor().map(|monitor| monitor.device);
-                match display::resolution(device.as_deref()) {
-                    Ok(current) => self.settings.desktop_resolution = Some(current),
+            let driver_restore = if choices.changes_driver_resolution() {
+                let Some(monitor) = self.target_monitor() else {
+                    self.errors
+                        .push("The Gaming Mode display is unavailable.".to_owned());
+                    self.begin_fixed_size_settle(context);
+                    return;
+                };
+                match display::current(Some(&monitor.device)) {
+                    Ok(mode) => Some(DriverRestore {
+                        monitor_id: monitor.id,
+                        mode,
+                    }),
                     Err(error) => {
                         self.errors
-                            .push(format!("Could not read the current resolution: {error}"));
+                            .push(format!("Could not read the current display mode: {error}"));
                         self.begin_fixed_size_settle(context);
                         return;
                     }
                 }
-            }
+            } else {
+                None
+            };
             if choices.change_output_device {
                 let Some(_) = self.settings.gaming_output_device_id else {
                     self.errors
@@ -1263,6 +1334,8 @@ impl GuiApp {
                 .make_monitor_primary
                 .then(|| self.primary_to_replace())
                 .flatten();
+            let previous_driver_restore =
+                std::mem::replace(&mut self.settings.driver_restore, driver_restore);
             self.settings.gaming_mode_active = true;
             self.settings.active_mode_features = Some(choices.clone());
             self.settings.taskbar_auto_hide_before_activation = choices
@@ -1281,6 +1354,7 @@ impl GuiApp {
                 self.settings.active_mode_features = None;
                 self.settings.taskbar_auto_hide_before_activation = None;
                 self.settings.pending_resolution = previous_pending_resolution;
+                self.settings.driver_restore = previous_driver_restore;
                 self.settings.output_before_activation = previous_output_snapshot;
                 self.settings.primary_before_activation = previous_primary;
                 self.errors.push(format!(
@@ -1358,12 +1432,6 @@ impl GuiApp {
         if let Err(error) = audio_result {
             errors.push(error);
         }
-        if !was_enabled && choices.boost_performance {
-            if let Err(error) = perf::power_high() {
-                errors.push(error);
-            }
-            self.apps_note = memory_note(&boost::free_memory(&self.spared_game()));
-        }
         self.restore_actions_failed = was_enabled && !errors.is_empty();
         if self.restore_actions_failed {
             self.settings.active_mode_features = Some(choices.clone());
@@ -1389,7 +1457,11 @@ impl GuiApp {
                 self.settings.pending_resolution = pending_resolution_for_mode(
                     false,
                     choices.changes_driver_resolution(),
-                    self.settings.desktop_resolution,
+                    self.settings
+                        .driver_restore
+                        .as_ref()
+                        .map(|restore| restore.mode.resolution)
+                        .or(self.settings.desktop_resolution),
                 );
                 self.settings.output_before_activation = None;
 
@@ -1452,8 +1524,7 @@ impl GuiApp {
         let Some(pending) = self.settings.pending_resolution else {
             return;
         };
-        let target = pending.target;
-        match self.apply_profile_resolution(target) {
+        match self.apply_profile_resolution(pending) {
             Ok(()) => self.settings.pending_resolution = None,
             Err(error) => self.pending_resolution = Some((pending, error)),
         }
@@ -1486,7 +1557,20 @@ impl GuiApp {
         now: f64,
         change_resolution: bool,
     ) {
-        if self.mode_transition.is_some() {
+        if self.mode_transition.is_some() || self.quit_running {
+            return;
+        }
+        if !self.settings.gaming_mode_active
+            && self
+                .settings
+                .pending_resolution
+                .is_some_and(|pending| pending.profile == ResolutionProfile::Desktop)
+        {
+            push_unique_error(
+                &mut self.errors,
+                "Finish restoring the previous display mode before starting another game."
+                    .to_owned(),
+            );
             return;
         }
 
@@ -1619,19 +1703,24 @@ impl GuiApp {
             .map(|monitor| monitor.id)
     }
 
-    fn selected_game_exe(&mut self) -> Option<String> {
-        self.selected_profile_mut()
+    fn selected_game_exe(&self) -> Option<String> {
+        self.settings
+            .selected_profile
+            .and_then(|index| self.settings.profiles.get(index))
             .map(|profile| profile.exe.trim().to_owned())
             .filter(|exe| !exe.is_empty())
     }
 
-    /// The game Freeze, Quit and Free up memory must leave alone: the selected
-    /// program and the game Gaming Mode is following.
-    fn spared_game(&mut self) -> boost::Game {
-        boost::Game {
-            exe: self.selected_game_exe().map(PathBuf::from),
-            pid: self.watched_pid,
+    fn cleanup_game(&self) -> game::Session {
+        if let Some(game) = &self.manual_game
+            && game.resolve().window_owner.is_some()
+        {
+            return game.clone();
         }
+        if let Some(game) = &self.active_game {
+            return game.clone();
+        }
+        game::Session::new(self.selected_game_exe().map(PathBuf::from), None, None)
     }
 
     fn selected_profile_mut(&mut self) -> Option<&mut GameProfile> {
@@ -1737,25 +1826,38 @@ impl GuiApp {
             .active_mode_features
             .clone()
             .unwrap_or_else(|| self.settings.features.clone());
-        let bounds = self.target_monitor().map(|monitor| {
-            self.card_area_for(&monitor)
+        let target = self.target_monitor().map(|monitor| {
+            let area = self
+                .card_area_for(&monitor)
                 .filter(area::ScreenArea::is_active)
                 .map(|card| card.bounds(monitor.bounds))
-                .or_else(|| area_bounds(&features, &monitor))
-                .unwrap_or(monitor.bounds)
+                .or_else(|| area_bounds(&features, &monitor));
+            game::WindowTarget {
+                bounds: area.unwrap_or(monitor.bounds),
+                keep_in_area: area.is_some(),
+            }
         });
-        let started = match game::start(Path::new(&exe), bounds) {
+        let started = match game::start(Path::new(&exe), target) {
             Ok(started) => started,
             Err(error) => {
                 self.errors.push(error);
                 return;
             }
         };
-        if features.boost_performance {
-            perf::boost_game(Path::new(&exe));
-        }
         let pid = started.pid;
         self.errors.extend(started.warning);
+        self.active_game = Some(game::Session::new(
+            Some(PathBuf::from(exe)),
+            started.root,
+            started.job.clone(),
+        ));
+        self.manual_game = None;
+        self.next_boost_check = Instant::now();
+        self.auto_freeze_applied = false;
+        self.observed_game = None;
+        self.missing_game_polls = 0;
+        self.tuned_game = None;
+        self.last_ac_status = None;
         let sender = self.game_exit_sender.clone();
         let context = context.clone();
         let grace = if started.adopted {
@@ -1792,6 +1894,86 @@ impl GuiApp {
         }
     }
 
+    fn sync_session_boost(&mut self, context: &egui::Context, animation_time: f64) {
+        let Some(game) = self.active_game.clone() else {
+            return;
+        };
+        let Some(features) = self.settings.active_mode_features.as_ref() else {
+            return;
+        };
+        let auto_freeze = features.auto_freeze && !self.auto_freeze_applied;
+        let priority = features.boost_performance;
+        let power = features.performance_power_on_ac;
+        if self.mode_transition.is_some() || self.quit_running {
+            return;
+        }
+        const INTERVAL: Duration = Duration::from_secs(2);
+        let now = Instant::now();
+        if now < self.next_boost_check {
+            context.request_repaint_after(self.next_boost_check - now);
+            return;
+        }
+        self.next_boost_check = now + INTERVAL;
+        context.request_repaint_after(INTERVAL);
+        let owner = game.resolve().window_owner;
+        let stable_owner =
+            owner.is_some() && owner == self.observed_game && self.missing_game_polls == 0;
+        if let Some(owner) = owner {
+            self.observed_game = Some(owner);
+            self.missing_game_polls = 0;
+        } else if self
+            .observed_game
+            .is_some_and(|game| game::ProcessIdentity::read(game.pid) != Some(game))
+        {
+            self.missing_game_polls += 1;
+            if self.missing_game_polls >= 2 {
+                self.request_mode_toggle(context, animation_time);
+                return;
+            }
+        }
+        // A minimized game still owns the boost until its process exits.
+        let running = owner.or_else(|| {
+            self.observed_game
+                .filter(|game| game::ProcessIdentity::read(game.pid) == Some(*game))
+        });
+        if priority && self.tuned_game != running {
+            let result = running.map_or_else(perf::release_priority, perf::prioritize);
+            if let Err(error) = result {
+                push_unique_error(&mut self.errors, error);
+            }
+            self.tuned_game = running;
+        }
+        if power {
+            let on_ac = running.is_some() && perf::on_ac_power();
+            if self.last_ac_status != Some(on_ac) {
+                let result = if on_ac {
+                    perf::power_high()
+                } else {
+                    perf::release_power()
+                };
+                if let Err(error) = result {
+                    push_unique_error(&mut self.errors, error);
+                }
+                self.last_ac_status = Some(on_ac);
+            }
+        }
+        if auto_freeze && stable_owner {
+            self.auto_freeze_applied = true;
+            if self.frozen_apps == 0 {
+                let result = self.cleanup_scope().and_then(|only| {
+                    boost::suspend_others(&game, only, &self.settings.quit_keep, true)
+                });
+                match result {
+                    Ok(count) => {
+                        self.frozen_apps = count;
+                        self.apps_note = format!("Auto-freeze paused {}.", app_count(count));
+                    }
+                    Err(error) => self.apps_note = error,
+                }
+            }
+        }
+    }
+
     /// What the Screen resolution card set on `monitor` (inactive for a plain driver
     /// resolution), when it overrides Gaming Mode there.
     fn card_area_for(&self, monitor: &display::Monitor) -> Option<area::ScreenArea> {
@@ -1811,21 +1993,45 @@ impl GuiApp {
     /// Ends the follow-up on the current game and gives an adopted window its frame back.
     fn release_game(&mut self) {
         self.watched_pid = None;
+        self.active_game = None;
+        self.manual_game = None;
+        self.cleanup_prompt = None;
         game::stop_guarding();
         if let Some(undo) = self.game_undo.take() {
             undo.apply();
         }
     }
 
-    fn apply_profile_resolution(&self, target: Resolution) -> Result<(), String> {
-        let device = self.target_monitor().map(|monitor| monitor.device);
-        let device = device.as_deref();
-        let current = display::resolution(device)
-            .map_err(|error| format!("Could not read the current resolution: {error}"))?;
-        if current == target {
+    fn apply_profile_resolution(&self, pending: PendingResolution) -> Result<(), String> {
+        let exact = self.settings.driver_restore.as_ref();
+        let monitor = match exact {
+            Some(restore) => display::monitors()
+                .into_iter()
+                .find(|monitor| monitor.id == restore.monitor_id)
+                .ok_or("Reconnect the Gaming Mode display to finish the resolution change.")?,
+            None => self
+                .target_monitor()
+                .ok_or("The Gaming Mode display is unavailable.")?,
+        };
+        let device = Some(monitor.device.as_str());
+        let current = display::current(device)
+            .map_err(|error| format!("Could not read the current display mode: {error}"))?;
+        let target = pending.target;
+        let refresh = match pending.profile {
+            ResolutionProfile::Desktop => exact
+                .map(|restore| restore.mode.refresh)
+                .filter(|&refresh| refresh > 1),
+            ResolutionProfile::Gaming if current.resolution != target => {
+                display::gaming_refresh(device, target, current.refresh).map_err(|error| {
+                    format!("Could not select a refresh rate for {target}: {error}")
+                })?
+            }
+            ResolutionProfile::Gaming => None,
+        };
+        if !mode_differs(current, target, refresh) {
             return Ok(());
         }
-        change_mode(device, target, None)
+        change_mode(device, target, refresh)
     }
 
     /// The monitor the Screen resolution card is editing.
@@ -1964,10 +2170,20 @@ impl GuiApp {
     /// Puts every changed monitor back to native and takes all covers off. A
     /// monitor that is no longer connected has nothing left to reset.
     fn reset_resolution_tool(&mut self) {
+        self.reset_resolution_tool_preserving_mode(None);
+    }
+
+    fn reset_resolution_tool_preserving_mode(&mut self, preserve: Option<&str>) {
         self.end_resolution_trial(false);
         let monitors = display::monitors();
         let mut failed = Vec::new();
-        for entry in std::mem::take(&mut self.resolution_tool.touched) {
+        for mut entry in std::mem::take(&mut self.resolution_tool.touched) {
+            if preserve == Some(entry.id.as_str()) {
+                area::release_key(&tool_area_key(&entry.id));
+                entry.area = area::ScreenArea::default();
+                failed.push(entry);
+                continue;
+            }
             let Some(monitor) = monitors.iter().find(|monitor| monitor.id == entry.id) else {
                 area::release_key(&tool_area_key(&entry.id));
                 continue;
@@ -2249,11 +2465,15 @@ impl GuiApp {
                 accent_checkbox(
                     ui,
                     &mut self.settings.features.boost_performance,
-                    "Maximize game performance",
+                    "Boost game CPU priority",
                 )
                 .on_hover_text(
-                    "Gives the game high CPU and graphics-scheduler priority (including helper processes it starts later), stops Windows from throttling it, frees idle memory from the other programs, and switches to the High Performance power plan until Gaming Mode ends. Your own plan comes back afterwards. A game running as administrator keeps its priority unless this app does too. It uses more power on a laptop.",
+                    "Temporarily raises the verified game process to Above normal priority.",
                 );
+                accent_checkbox(ui, &mut self.settings.features.auto_freeze, "Auto-freeze other apps")
+                    .on_hover_text("Freeze eligible apps after the game window appears. Resume them when the game exits.");
+                accent_checkbox(ui, &mut self.settings.features.performance_power_on_ac, "High Performance on AC")
+                    .on_hover_text("Use the High Performance power plan while this game is running on external power.");
             });
 
             if gaming_mode && self.restore_actions_failed {
@@ -2355,155 +2575,207 @@ impl GuiApp {
         });
     }
 
-    /// Freeze or quit the other open apps the moment a button is pressed, in
-    /// either mode; no game has to be started.
     fn show_other_app_buttons(&mut self, ui: &mut egui::Ui) {
         const GAP: f32 = 8.0;
         let size = Vec2::new((ui.available_width() - GAP) / 2.0, 36.0);
         let frozen = self.frozen_apps > 0;
-        let keeping = !self.settings.quit_keep.is_empty();
-        let (mut freeze, mut quit, mut free) = (false, false, false);
+        let mut action = None;
+        let mut resume = false;
         ui.add_enabled_ui(self.mode_transition.is_none() && !self.quit_running, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = GAP;
-                let label = if frozen {
-                    "Resume frozen apps"
-                } else {
-                    "Freeze other apps"
-                };
-                freeze = animated_text_button(ui, label, size, AnimatedButtonTone::Secondary, false)
-                    .on_hover_text(
-                        "Pauses every other app with a window right now, plus background programs such as OneDrive, Dropbox, Google Drive, Adobe Creative Cloud helpers, animated wallpapers and Phone Link, and resumes them all when pressed once more or when Desktop Mode returns. Nothing is lost: a paused app keeps its memory. Launchers, voice chat, capture and overlay tools and Windows system apps are left alone, and so is the game: the selected program, anything running from its install folder, everything it starts and anything working the graphics card hard.",
-                    )
-                    .clicked();
-                quit = animated_text_button(
-                    ui,
-                    if keeping {
-                        "Quit all but kept"
-                    } else {
-                        "Quit other apps"
-                    },
-                    size,
-                    AnimatedButtonTone::Secondary,
-                    false,
-                )
-                .on_hover_text(
-                    "Asks every other open app to close, like its close button, including File Explorer folders, Store apps such as Settings and apps on other virtual desktops, then lists any still open after a few seconds: an app with unsaved work asks first, and one that hides in the tray may stay open. Programs in the force-close list are ended after about two seconds if they ignore that, and with all displays selected the extra virtual desktops are closed too. Apps ticked under \"Keep open when quitting\", launchers, voice chat, capture and overlay tools and Windows system apps are left alone, and so is the game: the selected program, anything running from its install folder, everything it starts and anything working the graphics card hard.",
-                )
-                .clicked();
+                let label = if frozen { "Resume frozen apps" } else { "Freeze other apps" };
+                if animated_text_button(ui, label, size, AnimatedButtonTone::Secondary, false)
+                    .on_hover_text("Pause eligible apps while keeping their work in memory. The Keep open list applies to Freeze and Quit.")
+                    .clicked()
+                {
+                    if frozen { resume = true; } else { action = Some(CleanupAction::Freeze); }
+                }
+                if animated_text_button(ui, "Quit other apps", size, AnimatedButtonTone::Secondary, false)
+                    .on_hover_text("Ask eligible apps to close normally. Save prompts remain available and virtual desktops are preserved.")
+                    .clicked()
+                {
+                    action = Some(CleanupAction::Quit);
+                }
             });
-            free = animated_text_button(
-                ui,
-                "Free up memory",
-                Vec2::new(ui.available_width(), 36.0),
-                AnimatedButtonTone::Secondary,
-                false,
-            )
-            .on_hover_text(
-                "Asks Windows to take the idle memory back from every other program so the game gets it without waiting. Nothing is closed or lost: a program fetches back what it still uses, so it may be slower for a moment when you return to it. Launchers, voice chat, capture and overlay tools and Windows system apps are left alone, and so is the game and anything running from its install folder. The graphics card's own memory cannot be cleared from outside: closing the apps that use it, with Quit other apps, is what frees it.",
-            )
-            .clicked();
+            if animated_text_button(ui, "Free up memory", Vec2::new(ui.available_width(), 36.0), AnimatedButtonTone::Secondary, false)
+                .on_hover_text("Trim eligible apps’ working sets. They may need to reload that memory when used again.")
+                .clicked()
+            {
+                action = Some(CleanupAction::Trim);
+            }
         });
-        let refresh = self.show_quit_keep_list(ui);
+
+        if self.show_keep_list(ui) {
+            match self.cleanup_scope() {
+                Ok(only) => self.quit_candidates = boost::closable_apps(&self.cleanup_game(), only),
+                Err(error) => self.apps_note = error,
+            }
+        }
+        if resume {
+            match boost::resume_all() {
+                Ok(()) => {
+                    self.frozen_apps = 0;
+                    self.apps_note = "Resumed the frozen apps.".to_owned();
+                }
+                Err(error) => self.apps_note = error,
+            }
+        }
+        if let Some(action) = action {
+            let game = self.cleanup_game();
+            if game.resolve().window_owner.is_some() {
+                self.run_cleanup(action, game, true, ui.ctx());
+            } else {
+                self.cleanup_prompt = Some((action, boost::game_suggestions()));
+            }
+        }
+        self.show_cleanup_prompt(ui.ctx());
         if !self.apps_note.is_empty() {
             ui.add_space(3.0);
             ui.label(RichText::new(&self.apps_note).size(12.0).color(TEXT_MUTED));
         }
-        let game = self.spared_game();
-        let only = self.settings.features.scope(self.target_monitor().as_ref());
-        if refresh {
-            self.quit_candidates = boost::closable_apps(&game, only);
+    }
+
+    fn cleanup_scope(&self) -> Result<Option<display::Bounds>, String> {
+        let features = self
+            .settings
+            .active_mode_features
+            .as_ref()
+            .unwrap_or(&self.settings.features);
+        if !features.single_display {
+            return Ok(None);
         }
-        if !freeze && !quit && !free {
+        let monitor = match self.settings.gaming_monitor_id.as_deref() {
+            Some(id) => display::monitors()
+                .into_iter()
+                .find(|monitor| monitor.id == id),
+            None => self.target_monitor(),
+        };
+        monitor
+            .map(|monitor| Some(monitor.bounds))
+            .ok_or_else(|| "The selected monitor is unavailable. Cleanup was skipped.".to_owned())
+    }
+
+    fn show_cleanup_prompt(&mut self, context: &egui::Context) {
+        let Some((action, apps)) = self.cleanup_prompt.as_ref() else {
+            return;
+        };
+        let action = *action;
+        let mut selected = None;
+        let mut no_game = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::new("identify-game")).show(context, |ui| {
+            ui.heading("Which game should stay open?");
+            ui.label("The active game could not be verified. Choose it below, or confirm that no game is running.");
+            egui::ScrollArea::vertical().max_height(230.0).show(ui, |ui| {
+                for app in apps {
+                    if ui.button(running_app_label(app)).clicked() {
+                        selected = Some(app.exe.clone());
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                no_game = ui.button("No game is running").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if let Some(exe) = selected {
+            let game = self.cleanup_game().with_manual_app(exe);
+            self.cleanup_prompt = None;
+            if game.resolve().window_owner.is_none() {
+                self.apps_note =
+                    "That app no longer has a visible window. Choose the game again.".to_owned();
+                return;
+            }
+            self.manual_game = Some(game.clone());
+            self.run_cleanup(action, game, true, context);
+        } else if no_game {
+            self.cleanup_prompt = None;
+            let game = self.cleanup_game();
+            self.run_cleanup(action, game, false, context);
+        } else if cancel || modal.should_close() {
+            self.cleanup_prompt = None;
+        }
+    }
+
+    fn run_cleanup(
+        &mut self,
+        action: CleanupAction,
+        game: game::Session,
+        require_game: bool,
+        context: &egui::Context,
+    ) {
+        if self.mode_transition.is_some() || self.quit_running {
             return;
         }
-
-        self.errors.clear();
-        if free {
-            // Memory is shared by every monitor, so the screen scope does not apply.
-            self.apps_note = memory_note(&boost::free_memory(&game));
-        } else if quit {
-            self.frozen_apps = 0;
-            self.quit_running = true;
-            self.apps_note = "Closing the other apps...".to_owned();
-            let keep = self.settings.quit_keep.clone();
-            let force = self.settings.quit_force.clone();
-            let (sender, context) = (self.quit_sender.clone(), ui.ctx().clone());
-            // Waits for the apps to go, which would freeze the window here.
-            thread::spawn(move || {
-                let report = boost::close_others(&game, only, &keep, &force);
-                let _ = sender.send(report);
-                context.request_repaint();
-            });
-        } else if frozen {
-            boost::resume_all();
-            self.frozen_apps = 0;
-            self.apps_note = "Resumed the frozen apps.".to_owned();
-        } else {
-            match boost::suspend_others(&game, only) {
+        let only = match self.cleanup_scope() {
+            Ok(only) => only,
+            Err(error) => {
+                self.apps_note = error;
+                return;
+            }
+        };
+        let keep = &self.settings.quit_keep;
+        match action {
+            CleanupAction::Trim => {
+                self.apps_note = boost::free_memory(&game, keep, require_game)
+                    .map_or_else(|error| error, |report| memory_note(&report))
+            }
+            CleanupAction::Freeze => match boost::suspend_others(&game, only, keep, require_game) {
                 Ok(count) => {
                     self.frozen_apps = count;
                     self.apps_note = format!("Froze {}.", app_count(count));
                 }
-                Err(error) => self.errors.push(format!("Freeze: {error}")),
+                Err(error) => self.apps_note = error,
+            },
+            CleanupAction::Quit => {
+                if let Err(error) = boost::resume_all() {
+                    self.apps_note = error;
+                    return;
+                }
+                self.frozen_apps = 0;
+                self.quit_running = true;
+                self.apps_note = "Asking other apps to close...".to_owned();
+                let keep = keep.clone();
+                let (sender, context) = (self.quit_sender.clone(), context.clone());
+                thread::spawn(move || {
+                    let report = boost::close_others(&game, only, &keep, require_game);
+                    let _ = sender.send(report);
+                    context.request_repaint();
+                });
             }
         }
     }
 
-    /// The apps Quit would close, each with a tick to keep it open instead.
-    /// Returns whether the list should be read again: on opening it and on Refresh.
-    fn show_quit_keep_list(&mut self, ui: &mut egui::Ui) -> bool {
-        let kept = self
-            .quit_candidates
-            .iter()
-            .filter(|app| boost::is_kept(&app.exe, &self.settings.quit_keep))
-            .count();
-        let title = if kept == 0 {
-            "Keep open when quitting".to_owned()
+    fn show_keep_list(&mut self, ui: &mut egui::Ui) -> bool {
+        let count = self.settings.quit_keep.len();
+        let title = if count == 0 {
+            "Keep open".to_owned()
         } else {
-            format!("Keep open when quitting ({kept})")
+            format!("Keep open ({count})")
         };
         let mut refresh = false;
-        ui.add_space(4.0);
         let response = egui::CollapsingHeader::new(RichText::new(title).size(13.0))
             .id_salt("quit-keep-open")
             .show(ui, |ui| {
-                ui.label(
-                    RichText::new(
-                        "Ticked apps stay open when you press Quit. Game launchers, voice chat, capture and overlay tools, music and Windows system apps always do.",
-                    )
-                    .size(12.0)
-                    .color(TEXT_MUTED),
-                );
-                if self.quit_candidates.is_empty() {
-                    ui.label(RichText::new("No other apps are open.").size(12.0));
+                ui.label("Selected apps stay open for both Freeze and Quit. The active game and essential Windows processes are always protected.");
+                let mut apps = self.quit_candidates.clone();
+                for saved in &self.settings.quit_keep {
+                    let exe = PathBuf::from(saved);
+                    if apps.iter().any(|app| game::same_path(&app.exe, &exe)) { continue; }
+                    let title = exe.file_stem().map_or_else(|| saved.clone(), |name| name.to_string_lossy().into_owned());
+                    apps.push(game::RunningApp { title, exe });
                 }
-                for app in &self.quit_candidates {
-                    let mut keep = boost::is_kept(&app.exe, &self.settings.quit_keep);
-                    if accent_checkbox(ui, &mut keep, &running_app_label(app)).changed() {
-                        let path = app.exe.to_string_lossy().into_owned();
-                        let keep_list = &mut self.settings.quit_keep;
+                if apps.is_empty() { ui.label("No other apps found."); }
+                for app in apps {
+                    let keep_list = &mut self.settings.quit_keep;
+                    let mut keep = boost::is_kept(&app.exe, keep_list);
+                    if accent_checkbox(ui, &mut keep, &running_app_label(&app)).on_hover_text(app.exe.display().to_string()).changed() {
                         keep_list.retain(|kept| !game::same_path(Path::new(kept), &app.exe));
-                        if keep {
-                            keep_list.push(path);
-                        }
+                        if keep { keep_list.push(app.exe.to_string_lossy().into_owned()); }
                     }
                 }
-                if ui.small_button("Refresh").clicked() {
-                    refresh = true;
-                }
-                ui.separator();
-                ui.label(
-                    RichText::new(
-                        "Force-close after about two seconds if they ignore Quit (names, separated by commas):",
-                    )
-                    .size(12.0)
-                    .color(TEXT_MUTED),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.settings.quit_force)
-                        .desired_width(f32::INFINITY),
-                );
+                refresh = ui.small_button("Refresh").clicked();
             });
         refresh || response.header_response.clicked()
     }
@@ -2882,7 +3154,6 @@ impl GuiApp {
         }
 
         if let Some((pending, error)) = self.pending_resolution.clone() {
-            let target = pending.target;
             if !self.errors.is_empty() {
                 ui.add_space(5.0);
             }
@@ -2911,7 +3182,7 @@ impl GuiApp {
             )
             .clicked()
             {
-                match self.apply_profile_resolution(target) {
+                match self.apply_profile_resolution(pending) {
                     Ok(()) => {
                         self.settings.pending_resolution = None;
                         self.pending_resolution = None;
@@ -3081,6 +3352,15 @@ impl eframe::App for GuiApp {
                     }
                 }
                 TrayCommand::Quit => {
+                    if self.quit_running || self.mode_transition.is_some() {
+                        continue;
+                    }
+                    if self.settings.gaming_mode_active {
+                        self.toggle_mode(context, frame);
+                        if self.settings.gaming_mode_active || self.pending_resolution.is_some() {
+                            continue;
+                        }
+                    }
                     self.quitting = true;
                     context.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -3099,7 +3379,9 @@ impl eframe::App for GuiApp {
         }
 
         // Quitting the followed game ends Gaming Mode on its own.
-        while let Ok(pid) = self.game_exits.try_recv() {
+        while !self.quit_running
+            && let Ok(pid) = self.game_exits.try_recv()
+        {
             if self.watched_pid == Some(pid) {
                 self.watched_pid = None;
                 if self.settings.gaming_mode_active {
@@ -3110,10 +3392,13 @@ impl eframe::App for GuiApp {
 
         while let Ok(report) = self.quit_reports.try_recv() {
             self.quit_running = false;
-            self.apps_note = quit_note(report.asked, &report.left, report.forced, report.desktops);
-            self.quit_candidates = report.open;
+            self.apps_note = match report {
+                Ok(report) => quit_note(&report),
+                Err(error) => error,
+            };
         }
 
+        self.sync_session_boost(context, now);
         self.sync_exit_hotkey(context);
         while self.exit_presses.try_recv().is_ok() {
             if self.settings.gaming_mode_active {
@@ -3296,8 +3581,8 @@ impl eframe::App for GuiApp {
         } else {
             self.end_resolution_trial(false);
         }
-        boost::resume_all();
-        perf::release();
+        let _ = boost::resume_all();
+        let _ = perf::release();
         area::release();
         self.end_taskbar_access();
     }
@@ -3340,43 +3625,24 @@ fn app_count(count: usize) -> String {
     format!("{count} app{}", if count == 1 { "" } else { "s" })
 }
 
-/// What Quit achieved: how many apps went, which ones stayed, which programs had
-/// to be ended outright and how many extra virtual desktops were closed.
-fn quit_note(asked: usize, left: &[String], forced: usize, desktops: usize) -> String {
-    let mut note = if asked == 0 && left.is_empty() {
-        "No other apps to close.".to_owned()
-    } else {
-        closed_note(asked, left)
-    };
-    if forced > 0 {
-        note.push_str(&format!(" Force-closed {forced}."));
+fn quit_note(report: &boost::QuitReport) -> String {
+    if report.closed == 0 && report.left.is_empty() && report.without_window.is_empty() {
+        return "No other apps to close.".to_owned();
     }
-    if desktops > 0 {
-        let plural = if desktops == 1 { "" } else { "s" };
-        note.push_str(&format!(" Closed {desktops} extra desktop{plural}."));
+    let mut note = format!("Closed {}.", app_count(report.closed));
+    if !report.left.is_empty() {
+        note.push_str(&format!(
+            " Still open or waiting for input: {}.",
+            report.left.join(", ")
+        ));
+    }
+    if !report.without_window.is_empty() {
+        note.push_str(&format!(
+            " No closeable window: {}.",
+            report.without_window.join(", ")
+        ));
     }
     note
-}
-
-fn closed_note(asked: usize, left: &[String]) -> String {
-    let closed = asked.saturating_sub(left.len());
-    if left.is_empty() {
-        return format!("Closed {}.", app_count(closed));
-    }
-    const SHOWN: usize = 4;
-    let mut names = left
-        .iter()
-        .take(SHOWN)
-        .map(|title| format!("\"{title}\""))
-        .collect::<Vec<_>>()
-        .join(", ");
-    if left.len() > SHOWN {
-        names.push_str(&format!(" and {} more", left.len() - SHOWN));
-    }
-    format!(
-        "Closed {}. Still open: {names}. They may be asking to save or hiding in the tray.",
-        app_count(closed)
-    )
 }
 
 /// What a memory trim achieved, with the memory Windows could hand out at once.
@@ -3977,13 +4243,13 @@ fn change_mode(
 ) -> Result<(), String> {
     match display::set_mode(device, target, refresh) {
         Ok(ChangeOutcome::Applied) => {
-            let applied = display::resolution(device)
+            let applied = display::current(device)
                 .map_err(|error| format!("Could not verify {target}: {error}"))?;
-            if applied == target {
+            if !mode_differs(applied, target, refresh) {
                 Ok(())
             } else {
                 Err(format!(
-                    "Windows kept the display at {applied} instead of {target}."
+                    "Windows kept the display at {applied} instead of the requested {target} mode."
                 ))
             }
         }
@@ -4856,26 +5122,15 @@ mod tests {
     }
 
     #[test]
-    fn quit_note_says_what_closed_and_what_is_left() {
-        let left = |titles: &[&str]| titles.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>();
-        assert_eq!(quit_note(0, &[], 0, 0), "No other apps to close.");
-        assert_eq!(quit_note(3, &[], 0, 0), "Closed 3 apps.");
+    fn quit_note_lists_save_prompts_and_windowless_apps_separately() {
+        let report = boost::QuitReport {
+            closed: 2,
+            left: vec!["Notepad".to_owned()],
+            without_window: vec!["Sync".to_owned()],
+        };
         assert_eq!(
-            quit_note(3, &left(&["Notepad"]), 0, 0),
-            "Closed 2 apps. Still open: \"Notepad\". They may be asking to save or hiding in the tray."
-        );
-        let many = left(&["a", "b", "c", "d", "e", "f"]);
-        assert!(quit_note(6, &many, 0, 0).contains("\"a\", \"b\", \"c\", \"d\" and 2 more"));
-        // An app kept open and already counted out never makes the count negative.
-        assert!(quit_note(0, &left(&["Kept"]), 0, 0).starts_with("Closed 0 apps."));
-        // Forced programs and closed desktops are reported even when nothing was asked.
-        assert_eq!(
-            quit_note(0, &[], 2, 1),
-            "No other apps to close. Force-closed 2. Closed 1 extra desktop."
-        );
-        assert_eq!(
-            quit_note(4, &[], 1, 3),
-            "Closed 4 apps. Force-closed 1. Closed 3 extra desktops."
+            quit_note(&report),
+            "Closed 2 apps. Still open or waiting for input: Notepad. No closeable window: Sync."
         );
     }
 
@@ -5130,6 +5385,42 @@ mod tests {
         assert!(!settings.startup_at_login);
         assert!(!settings.startup_minimized);
         assert_eq!(settings.window_transparency, 0);
+    }
+
+    #[test]
+    fn legacy_keep_selections_survive_and_automatic_cleanup_stays_off() {
+        let settings: Settings = ron::from_str(
+            r#"(settings_version:2,quit_keep:["C:/Discord.exe"],quit_force:"Discord")"#,
+        )
+        .unwrap();
+        assert_eq!(settings.quit_keep, ["C:/Discord.exe"]);
+        assert!(!settings.features.auto_freeze);
+        assert!(!settings.features.performance_power_on_ac);
+        assert!(!ron::to_string(&settings).unwrap().contains("quit_force"));
+    }
+
+    #[test]
+    fn driver_recovery_keeps_the_monitor_identity_and_previous_refresh() {
+        let mode = display::Mode {
+            resolution: Resolution::new(3440, 1440),
+            refresh: 100,
+        };
+        let settings = Settings {
+            driver_restore: Some(DriverRestore {
+                monitor_id: "target-display".to_owned(),
+                mode,
+            }),
+            pending_resolution: Some(PendingResolution::desktop(mode.resolution)),
+            ..Settings::default()
+        };
+        let serialized = ron::to_string(&DurableModeState::from_settings(&settings)).unwrap();
+        let state: DurableModeState = ron::from_str(&serialized).unwrap();
+        let mut restored = Settings::default();
+        state.apply_to_settings(&mut restored);
+        let recovery = restored.driver_restore.unwrap();
+        assert_eq!(recovery.monitor_id, "target-display");
+        assert_eq!(recovery.mode, mode);
+        assert_eq!(restored.pending_resolution, settings.pending_resolution);
     }
 
     #[test]

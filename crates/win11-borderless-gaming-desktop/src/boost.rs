@@ -16,49 +16,48 @@ use std::{
 
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, ERROR_SUCCESS, FILETIME, HANDLE, HWND, LPARAM, WPARAM},
+        Foundation::{HANDLE, HWND, LPARAM, WPARAM},
+        Security::{
+            EqualSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenSessionId, TokenUser,
+        },
         System::{
             Performance::{
                 PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY,
                 PDH_MORE_DATA, PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData,
                 PdhGetFormattedCounterArrayW, PdhOpenQueryW,
             },
-            Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RegGetValueW},
             SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
             Threading::{
-                GetCurrentProcessId, GetProcessTimes, OpenProcess,
-                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME,
-                PROCESS_TERMINATE, SetProcessWorkingSetSize, TerminateProcess,
+                GetCurrentProcess, GetCurrentProcessId, IsProcessCritical, OpenProcess,
+                OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+                PROCESS_SUSPEND_RESUME, SetProcessWorkingSetSize,
             },
         },
-        UI::{
-            Input::KeyboardAndMouse::{
-                INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
-                SendInput, VIRTUAL_KEY, VK_F4, VK_LCONTROL, VK_LWIN,
-            },
-            WindowsAndMessaging::{PostMessageW, WM_CLOSE},
+        UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
         },
     },
-    core::{PCWSTR, w},
+    core::{BOOL, Owned, PCWSTR, w},
 };
 
-use crate::{display::Bounds, game, gui, layout};
+use crate::{
+    display::Bounds,
+    game::{self, ProcessIdentity, Session},
+    gui, layout,
+};
 
 const SUSPENDED_FILE: &str = "suspended.txt";
 
-/// How long Quit waits for apps to go, how often it looks, and when it starts
-/// force-closing the programs on the user's list.
+/// How long Quit waits before reporting apps that stayed open.
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
 const CLOSE_POLL: Duration = Duration::from_millis(300);
-const FORCE_AFTER: Duration = Duration::from_secs(2);
 
-/// A program using more than this share of the graphics card is a game, whatever
-/// its exe is called. Two readings this far apart make one measurement.
+/// GPU use is a picker hint. It never authorizes cleanup or identifies a game.
 const GPU_BUSY: f64 = 20.0;
 const GPU_SAMPLE: Duration = Duration::from_millis(300);
 
-/// Apps that stay awake: launchers, voice chat, capture, overlays and music.
-const PROTECTED: [&str; 25] = [
+/// Recognizable tray apps that can remain running without a closeable window.
+const TRAY_APPS: &[&str] = &[
     "battle.net.exe",
     "borderless gaming tool.exe",
     "claude.exe",
@@ -71,7 +70,6 @@ const PROTECTED: [&str; 25] = [
     "lghub.exe",
     "medal.exe",
     "msiafterburner.exe",
-    "nvcontainer.exe",
     "nvidia app.exe",
     "nvidia overlay.exe",
     "obs32.exe",
@@ -122,68 +120,20 @@ unsafe extern "system" {
     fn NtResumeProcess(process: HANDLE) -> i32;
 }
 
-/// The game that Freeze, Quit and Free up memory must never touch: the selected
-/// program and the game Gaming Mode is following.
-#[derive(Clone, Default)]
-pub(crate) struct Game {
-    pub(crate) exe: Option<PathBuf>,
-    pub(crate) pid: Option<u32>,
-}
-
-impl Game {
-    /// Every process to leave alone, found by what it is, not only by its name:
-    /// the profile's exe is often a launcher stub, and the game itself is another
-    /// exe in the same install folder (or one it starts). So this is the game, any
-    /// program running from its folder, everything those start and, with `gpu`,
-    /// whatever is working the graphics card hard (about a third of a second).
-    ///
-    /// ponytail: children are found by parent pid, which Windows can reuse; the
-    /// worst case is sparing a program that should have been closed.
-    fn spared(&self, gpu: bool) -> HashSet<u32> {
-        let processes = game::processes();
-        let folder = self
-            .exe
-            .as_deref()
-            .and_then(Path::parent)
-            // Never a whole drive: a game exe sitting in a root would spare everything.
-            .filter(|folder| folder.parent().is_some());
-        let mut roots: HashSet<u32> = self.pid.into_iter().collect();
-        if let Some(exe) = self.exe.as_deref() {
-            roots.extend(processes.iter().map(|&(pid, ..)| pid).filter(|&pid| {
-                game::process_path(pid).is_some_and(|path| {
-                    game::same_path(&path, exe)
-                        || folder.is_some_and(|folder| in_folder(&path, folder))
-                })
-            }));
-        }
-        let mut spared = with_children(roots, &processes);
-        if gpu {
-            spared.extend(gpu_busy(&gpu_samples()));
-        }
-        spared
-    }
-}
-
-fn lower(path: &Path) -> String {
-    path.to_string_lossy().replace('/', "\\").to_lowercase()
-}
-
-/// Whether `path` is somewhere under `folder`.
-fn in_folder(path: &Path, folder: &Path) -> bool {
-    let mut prefix = lower(folder);
-    if !prefix.ends_with('\\') {
-        prefix.push('\\');
-    }
-    lower(path).starts_with(&prefix)
-}
-
-/// `family` plus every process started by one of its members, however deep.
-fn with_children(mut family: HashSet<u32>, processes: &[(u32, u32, String)]) -> HashSet<u32> {
-    while processes
-        .iter()
-        .any(|&(pid, parent, _)| family.contains(&parent) && family.insert(pid))
-    {}
-    family
+/// GPU use and foreground ownership rank suggestions. The user chooses the game.
+pub(crate) fn game_suggestions() -> Vec<game::RunningApp> {
+    let mut foreground = 0;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut foreground)) };
+    let busy = gpu_busy(&gpu_samples());
+    let mut apps = game::running_apps();
+    apps.sort_by_key(|app| {
+        let pids = game::copies(&app.exe);
+        (
+            !pids.iter().any(|(pid, _)| busy.contains(pid)),
+            !pids.iter().any(|(pid, _)| *pid == foreground),
+        )
+    });
+    apps
 }
 
 /// The pid in a graphics-card counter instance such as
@@ -289,85 +239,72 @@ fn kind_of(class: &str) -> Kind {
     }
 }
 
-/// One program with windows on screen, and those windows.
+/// A close request is sent only if both the app and its window still match.
 struct Target {
-    pid: u32,
+    process: ProcessIdentity,
+    kind: Kind,
     exe: PathBuf,
     title: String,
-    hwnds: Vec<HWND>,
+    windows: Vec<(HWND, ProcessIdentity)>,
 }
 
-/// Every other app with a window. Skips this app, protected apps, the `spared`
-/// game and, with `only`, apps that also have a window off that monitor: a
-/// process cannot be frozen or closed for one display alone.
-///
-/// `closing` also finds the windows the shell hides (another virtual desktop, a
-/// suspended Store app) and the ones Windows draws for others: File Explorer
-/// folders and Store apps, which a freeze must not touch.
-fn targets(spared: &HashSet<u32>, only: Option<Bounds>, closing: bool) -> Vec<Target> {
+fn targets(spared: &HashSet<ProcessIdentity>, only: Option<Bounds>, closing: bool) -> Vec<Target> {
     let own = unsafe { GetCurrentProcessId() };
     let windows_dir = windows_dir();
-    let windows = if closing {
-        game::all_top_level_windows()
-    } else {
-        game::top_level_windows()
-    };
-
-    let mut found: Vec<(u32, Kind, HWND)> = Vec::new();
-    for window in windows {
-        if window.pid == own
-            || !game::is_app_window(window.hwnd)
-            || game::window_title(window.hwnd).is_empty()
-        {
+    let mut found = Vec::new();
+    for window in game::all_top_level_windows() {
+        if window.pid == own || !game::is_app_window(window.hwnd) {
             continue;
         }
-        let class = if closing {
-            game::window_class(window.hwnd)
-        } else {
-            String::new()
-        };
-        // A Store app's inner window is closed through its frame.
-        if class == game::CORE_WINDOW {
+        let class = game::window_class(window.hwnd);
+        if class == game::CORE_WINDOW || game::window_title(window.hwnd).is_empty() {
             continue;
         }
         let kind = kind_of(&class);
-        let pid = match kind {
-            Kind::Hosted => game::hosted_pid(window.hwnd).unwrap_or(window.pid),
-            _ => window.pid,
+        let pid = if kind == Kind::Hosted {
+            let Some(pid) = game::hosted_pid(window.hwnd) else {
+                continue;
+            };
+            pid
+        } else {
+            window.pid
         };
-        found.push((pid, kind, window.hwnd));
+        let off = only
+            .is_some_and(|bounds| window.cloaked || !layout::is_on_monitor(window.hwnd, bounds));
+        found.push((pid, kind, window, off));
     }
 
-    // A folder or Store window is judged alone; any other app by all its windows.
-    let off = |hwnd| only.is_some_and(|bounds| !layout::is_on_monitor(hwnd, bounds));
+    // Shared hosts are scoped per window. Ordinary apps are scoped as a group.
     let elsewhere: HashSet<u32> = found
         .iter()
-        .filter(|&&(_, kind, hwnd)| kind == Kind::Plain && off(hwnd))
-        .map(|&(pid, ..)| pid)
+        .filter(|(_, kind, _, off)| *kind == Kind::Plain && *off)
+        .map(|(pid, ..)| *pid)
         .collect();
-    found.retain(|&(pid, kind, hwnd)| match kind {
-        Kind::Plain => !elsewhere.contains(&pid),
-        _ => !off(hwnd),
-    });
-
-    let mut apps: Vec<(u32, Kind, Vec<HWND>)> = Vec::new();
-    for (pid, kind, hwnd) in found {
-        match apps.iter_mut().find(|(known, ..)| *known == pid) {
-            Some((.., hwnds)) => hwnds.push(hwnd),
-            None => apps.push((pid, kind, vec![hwnd])),
+    let mut apps: Vec<Target> = Vec::new();
+    for (pid, kind, window, off) in found {
+        if off || elsewhere.contains(&pid) || (!closing && (kind != Kind::Plain || window.cloaked))
+        {
+            continue;
         }
+        let Some(owner) = ProcessIdentity::read(window.pid) else {
+            continue;
+        };
+        if let Some(app) = apps.iter_mut().find(|app| app.process.pid == pid) {
+            app.windows.push((window.hwnd, owner));
+            continue;
+        }
+        let Some((process, exe)) = eligible_process(pid, spared, &windows_dir, kind) else {
+            continue;
+        };
+        apps.push(Target {
+            process,
+            kind,
+            exe,
+            title: game::window_title(window.hwnd),
+            windows: vec![(window.hwnd, owner)],
+        });
     }
-    apps.into_iter()
-        .filter_map(|(pid, kind, hwnds)| {
-            let exe = game::process_path(pid)?;
-            (!is_protected(pid, &exe, spared, &windows_dir, kind)).then(|| Target {
-                pid,
-                title: game::window_title(hwnds[0]),
-                exe,
-                hwnds,
-            })
-        })
-        .collect()
+    apps
 }
 
 fn windows_dir() -> String {
@@ -376,78 +313,115 @@ fn windows_dir() -> String {
         .to_lowercase()
 }
 
-/// The `BACKGROUND` programs that are running, unprotected, and have no window on
-/// a monitor `only` leaves alone (`elsewhere` holds those windowed apps' pids).
-fn background(spared: &HashSet<u32>, elsewhere: &HashSet<u32>) -> Vec<u32> {
-    let own = unsafe { GetCurrentProcessId() };
+/// Recognized windowless apps can be listed and frozen when all displays are in scope.
+fn candidates(
+    spared: &HashSet<ProcessIdentity>,
+    only: Option<Bounds>,
+    closing: bool,
+) -> Vec<Target> {
+    let mut found = targets(spared, only, closing);
+    if only.is_some() {
+        return found;
+    }
+    let window_owners: HashSet<_> = if closing {
+        found.iter().map(|app| app.process).collect()
+    } else {
+        // Do not freeze hosted apps or apps whose only windows are cloaked.
+        targets(spared, None, true)
+            .into_iter()
+            .map(|app| app.process)
+            .collect()
+    };
     let windows_dir = windows_dir();
-    game::processes()
-        .into_iter()
-        .filter(|(pid, _, name)| {
-            *pid != own && BACKGROUND.contains(&name.as_str()) && !elsewhere.contains(pid)
-        })
-        .filter(|&(pid, ..)| {
-            game::process_path(pid)
-                .is_some_and(|path| !is_protected(pid, &path, spared, &windows_dir, Kind::Plain))
-        })
-        .map(|(pid, ..)| pid)
-        .collect()
+    found.extend(
+        game::processes()
+            .into_iter()
+            .filter(|(_, _, name)| {
+                BACKGROUND.contains(&name.as_str()) || TRAY_APPS.contains(&name.as_str())
+            })
+            .filter_map(|(pid, _, _)| {
+                let (process, exe) = eligible_process(pid, spared, &windows_dir, Kind::Plain)?;
+                if window_owners.contains(&process) {
+                    return None;
+                }
+                let title = exe.file_stem()?.to_string_lossy().into_owned();
+                Some(Target {
+                    process,
+                    kind: Kind::Plain,
+                    exe,
+                    title,
+                    windows: Vec::new(),
+                })
+            }),
+    );
+    found
 }
 
-/// Freezes every other app with a window, plus the windowless `BACKGROUND`
-/// programs. Returns how many were frozen.
-///
-/// ponytail: one snapshot when asked; windows opened later stay awake.
-/// Only the process that owns the window freezes, so a browser's helper
-/// processes keep running. Add a periodic sweep if that matters.
-pub(crate) fn suspend_others(game: &Game, only: Option<Bounds>) -> Result<usize, String> {
-    resume_all();
-    let spared = game.spared(true);
-    let mut pids: Vec<u32> = targets(&spared, only, false)
-        .into_iter()
-        .map(|app| app.pid)
-        .collect();
-    // A background program with a window on another monitor is left alone, like
-    // any other app there.
-    let elsewhere: HashSet<u32> = if only.is_some() {
-        targets(&spared, None, false)
-            .into_iter()
-            .map(|app| app.pid)
-            .collect()
-    } else {
-        HashSet::new()
-    };
-    for pid in background(&spared, &elsewhere) {
-        if !pids.contains(&pid) {
-            pids.push(pid);
-        }
-    }
-    let frozen: Vec<(u32, u64)> = pids
-        .into_iter()
-        .filter_map(|pid| Some((pid, suspend(pid)?)))
-        .collect();
+fn eligible_targets<'a>(
+    apps: &'a [Target],
+    spared: &'a HashSet<ProcessIdentity>,
+    keep: &'a [String],
+) -> impl Iterator<Item = &'a Target> {
+    apps.iter()
+        .filter(move |app| !spared.contains(&app.process) && !is_kept(&app.exe, keep))
+}
 
-    // A freeze nothing remembers could never be undone, so undo it now.
-    if let Err(error) = record(&frozen) {
-        resume(&frozen);
-        return Err(error);
+fn protected_for_action(
+    session: &Session,
+    keep: &[String],
+    require_game: bool,
+) -> Result<HashSet<ProcessIdentity>, String> {
+    let mut protected = game::kept_families(keep);
+    let game = session.resolve();
+    if require_game && game.window_owner.is_none() {
+        return Err(
+            "The game window is no longer verified. Select the running game and try again."
+                .to_owned(),
+        );
+    }
+    protected.extend(game.protected);
+    Ok(protected)
+}
+
+pub(crate) fn suspend_others(
+    session: &Session,
+    only: Option<Bounds>,
+    keep: &[String],
+    require_game: bool,
+) -> Result<usize, String> {
+    let apps = candidates(&session.resolve().protected, only, false);
+    let protected = protected_for_action(session, keep, require_game)?;
+    resume_all()?;
+    let mut frozen = Vec::new();
+    for app in eligible_targets(&apps, &protected, keep) {
+        if !app.windows.is_empty()
+            && !app
+                .windows
+                .iter()
+                .any(|&(hwnd, owner)| app.owns_window(hwnd, owner))
+        {
+            continue;
+        }
+        if suspend(app.process) {
+            frozen.push((app.process.pid, app.process.created));
+            if let Err(error) = record(&frozen) {
+                let remaining = resume(&frozen);
+                if !remaining.is_empty() {
+                    record(&remaining)?;
+                }
+                return Err(error);
+            }
+        }
     }
     Ok(frozen.len())
 }
 
-/// The apps `close_others` would ask to close, one per program, for a picker of
-/// the ones to keep open. Quick enough for the UI thread: it does not look at the
-/// graphics card, so a busy app may be listed that Quit would then spare.
-pub(crate) fn closable_apps(game: &Game, only: Option<Bounds>) -> Vec<game::RunningApp> {
-    closable(&game.spared(false), only)
-}
-
-fn closable(spared: &HashSet<u32>, only: Option<Bounds>) -> Vec<game::RunningApp> {
-    let mut apps: Vec<game::RunningApp> = Vec::new();
-    for app in targets(spared, only, true) {
+pub(crate) fn closable_apps(session: &Session, only: Option<Bounds>) -> Vec<game::RunningApp> {
+    let mut apps = Vec::new();
+    for app in candidates(&session.resolve().protected, only, true) {
         if !apps
             .iter()
-            .any(|known| game::same_path(&known.exe, &app.exe))
+            .any(|known: &game::RunningApp| game::same_path(&known.exe, &app.exe))
         {
             apps.push(game::RunningApp {
                 title: app.title,
@@ -459,188 +433,112 @@ fn closable(spared: &HashSet<u32>, only: Option<Bounds>) -> Vec<game::RunningApp
     apps
 }
 
-/// What a Quit did: how many apps it asked, the titles still open once it
-/// stopped waiting, every app still open for the keep list, how many programs it
-/// had to force-close and how many extra virtual desktops it closed.
 pub(crate) struct QuitReport {
-    pub(crate) asked: usize,
+    pub(crate) closed: usize,
     pub(crate) left: Vec<String>,
-    pub(crate) open: Vec<game::RunningApp>,
-    pub(crate) forced: usize,
-    pub(crate) desktops: usize,
+    pub(crate) without_window: Vec<String>,
 }
 
-/// Asks every other app with a window, except the `keep` programs, to close, the
-/// way its close button would, so an app with unsaved work still asks first.
-/// Then waits a few seconds for them to go, so run it off the UI thread. Frozen
-/// apps are thawed first, since a frozen app cannot answer.
-///
-/// Programs named in `force` (comma-separated) that are still running after
-/// `FORCE_AFTER` are ended outright: tray apps and the like that ignore a polite
-/// close. Without `only`, the extra virtual desktops are closed at the end, which
-/// moves any window left on them to the one that remains.
-///
-/// ponytail: any other app that asks to save or hides in the tray stays open and
-/// is reported as left; only the `force` list is ended outright.
+impl Target {
+    fn owns_window(&self, hwnd: HWND, owner: ProcessIdentity) -> bool {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        pid == owner.pid
+            && ProcessIdentity::read(pid) == Some(owner)
+            && kind_of(&game::window_class(hwnd)) == self.kind
+            && (self.kind != Kind::Hosted || game::hosted_pid(hwnd) == Some(self.process.pid))
+    }
+
+    fn still_open(&self) -> bool {
+        if self.kind == Kind::Folder {
+            return self
+                .windows
+                .iter()
+                .any(|&(hwnd, owner)| self.owns_window(hwnd, owner));
+        }
+        ProcessIdentity::read(self.process.pid) == Some(self.process)
+    }
+
+    fn request_close(&self, only: Option<Bounds>) {
+        if self.kind == Kind::Plain
+            && only.is_some_and(|bounds| {
+                self.windows
+                    .iter()
+                    .any(|&(hwnd, _)| !layout::is_on_monitor(hwnd, bounds))
+            })
+        {
+            return;
+        }
+        for &(hwnd, owner) in &self.windows {
+            if self.owns_window(hwnd, owner)
+                && only.is_none_or(|bounds| layout::is_on_monitor(hwnd, bounds))
+            {
+                let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            }
+        }
+    }
+}
+
+/// Send one normal close request to each verified window. Save prompts stay interactive.
 pub(crate) fn close_others(
-    game: &Game,
+    session: &Session,
     only: Option<Bounds>,
     keep: &[String],
-    force: &str,
-) -> QuitReport {
-    resume_all();
-    let spared = game.spared(true);
-    let asked = targets(&spared, only, true)
-        .into_iter()
-        .filter(|app| !is_kept(&app.exe, keep))
-        .inspect(|app| {
-            for hwnd in &app.hwnds {
-                let _ = unsafe { PostMessageW(Some(*hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-            }
-        })
-        .count();
-
-    let names = force_names(force);
-    let mut forced: HashSet<u32> = HashSet::new();
+    require_game: bool,
+) -> Result<QuitReport, String> {
+    let apps = candidates(&session.resolve().protected, only, true);
+    let spared = protected_for_action(session, keep, require_game)?;
+    let mut requested = Vec::new();
+    let mut without_window = Vec::new();
+    for app in eligible_targets(&apps, &spared, keep) {
+        if !app.still_open() {
+            continue;
+        }
+        if app.windows.is_empty() {
+            without_window.push(app.title.clone());
+            continue;
+        }
+        app.request_close(only);
+        requested.push(app);
+    }
     let started = Instant::now();
-    let (open, left) = loop {
-        let open = closable(&spared, only);
-        let left: Vec<String> = open
+    loop {
+        let left: Vec<_> = requested
             .iter()
-            .filter(|app| !is_kept(&app.exe, keep))
+            .filter(|app| app.still_open())
             .map(|app| app.title.clone())
             .collect();
-        let stuck = force_targets(&spared, keep, &names);
-        let waited = started.elapsed();
-        if (left.is_empty() && stuck.is_empty()) || waited >= CLOSE_WAIT {
-            break (open, left);
-        }
-        if waited >= FORCE_AFTER {
-            forced.extend(stuck.into_iter().filter(|&pid| terminate(pid)));
+        if left.is_empty() || started.elapsed() >= CLOSE_WAIT {
+            return Ok(QuitReport {
+                closed: requested.len() - left.len(),
+                left,
+                without_window,
+            });
         }
         thread::sleep(CLOSE_POLL);
-    };
-    let desktops = if only.is_none() {
-        close_extra_desktops()
-    } else {
-        0
-    };
-    QuitReport {
-        asked,
-        left,
-        open,
-        forced: forced.len(),
-        desktops,
     }
 }
 
-/// Program names from a comma-separated list, as process names: trimmed,
-/// lowercase, with ".exe" added when left off.
-fn force_names(list: &str) -> Vec<String> {
-    list.split(',')
-        .map(|name| name.trim().to_lowercase())
-        .filter(|name| !name.is_empty())
-        .map(|name| {
-            if name.ends_with(".exe") {
-                name
-            } else {
-                format!("{name}.exe")
-            }
-        })
-        .collect()
-}
-
-/// The running programs named in `names` that may be ended: not this app, not the
-/// game, not a launcher or overlay, and not one the user chose to keep open.
-fn force_targets(spared: &HashSet<u32>, keep: &[String], names: &[String]) -> Vec<u32> {
-    let own = unsafe { GetCurrentProcessId() };
-    game::processes()
-        .into_iter()
-        .filter(|(pid, _, name)| {
-            *pid != own
-                && !spared.contains(pid)
-                && names.contains(name)
-                && !PROTECTED.contains(&name.as_str())
-        })
-        .filter(|&(pid, ..)| !game::process_path(pid).is_some_and(|path| is_kept(&path, keep)))
-        .map(|(pid, ..)| pid)
-        .collect()
-}
-
-fn terminate(pid: u32) -> bool {
-    let Ok(process) = (unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) }) else {
-        return false;
-    };
-    let ended = unsafe { TerminateProcess(process, 1) }.is_ok();
-    let _ = unsafe { CloseHandle(process) };
-    ended
-}
-
-/// How many virtual desktops exist, from the list of ids Windows keeps (16 bytes
-/// each). One when the list is missing, as it is until a second desktop is made.
-fn desktop_count() -> usize {
-    let mut bytes = 0_u32;
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops"),
-            w!("VirtualDesktopIDs"),
-            RRF_RT_REG_BINARY,
-            None,
-            None,
-            Some(&mut bytes),
-        )
-    };
-    if status == ERROR_SUCCESS {
-        (bytes as usize / 16).max(1)
-    } else {
-        1
-    }
-}
-
-/// Closes every virtual desktop but one, the way Ctrl+Win+F4 does it: each press
-/// closes the current desktop and moves its windows to the next. Returns how many
-/// went. The keys go to the foreground window, which is this app's.
-fn close_extra_desktops() -> usize {
-    let key = |vk: VIRTUAL_KEY, up: bool| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vk,
-                dwFlags: if up {
-                    KEYEVENTF_KEYUP
-                } else {
-                    KEYBD_EVENT_FLAGS(0)
-                },
-                ..Default::default()
-            },
-        },
-    };
-    let shortcut = [
-        key(VK_LCONTROL, false),
-        key(VK_LWIN, false),
-        key(VK_F4, false),
-        key(VK_F4, true),
-        key(VK_LWIN, true),
-        key(VK_LCONTROL, true),
-    ];
-    let start = desktop_count();
-    for _ in 1..start {
-        unsafe { SendInput(&shortcut, size_of::<INPUT>() as i32) };
-        thread::sleep(CLOSE_POLL);
-    }
-    start.saturating_sub(desktop_count())
-}
-
-/// Thaws everything this app froze, including before a crash. Idempotent.
-pub(crate) fn resume_all() {
+pub(crate) fn resume_all() -> Result<(), String> {
     let Some(path) = gui::recovery_file(SUSPENDED_FILE) else {
-        return;
+        return Ok(());
     };
-    if let Ok(text) = fs::read_to_string(&path) {
-        resume(&parse(&text));
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("Could not read the freeze recovery list: {error}")),
+    };
+    let remaining = resume(&parse(&text));
+    if remaining.is_empty() {
+        fs::remove_file(path)
+            .map_err(|error| format!("Could not clear the freeze recovery list: {error}"))
+    } else {
+        record(&remaining)?;
+        Err(format!(
+            "Windows could not resume {} app(s). Retry Resume frozen apps.",
+            remaining.len()
+        ))
     }
-    let _ = fs::remove_file(path);
 }
 
 /// What a memory trim did: how many processes were trimmed, and the memory
@@ -660,41 +558,37 @@ pub(crate) struct MemoryReport {
 /// ponytail: the standby list itself is not purged; that needs administrator
 /// rights and can slow the game's own loading. It runs on the calling thread, a
 /// fraction of a second for a typical desktop.
-pub(crate) fn free_memory(game: &Game) -> MemoryReport {
+pub(crate) fn free_memory(
+    session: &Session,
+    keep: &[String],
+    require_game: bool,
+) -> Result<MemoryReport, String> {
     let before = available_memory();
-    let own = unsafe { GetCurrentProcessId() };
-    let windows_dir = windows_dir();
-    let spared = game.spared(true);
-    let trimmed = game::processes()
-        .into_iter()
-        .filter(|&(pid, ..)| pid != own)
-        .filter(|&(pid, ..)| {
-            game::process_path(pid)
-                .is_some_and(|path| !is_protected(pid, &path, &spared, &windows_dir, Kind::Plain))
-        })
-        .filter(|&(pid, ..)| trim(pid))
+    let apps = candidates(&session.resolve().protected, None, false);
+    let spared = protected_for_action(session, keep, require_game)?;
+    let trimmed = eligible_targets(&apps, &spared, keep)
+        .filter(|app| trim(app.process))
         .count();
-    MemoryReport {
+    Ok(MemoryReport {
         trimmed,
         before,
         after: available_memory(),
-    }
+    })
 }
 
-fn trim(pid: u32) -> bool {
+fn trim(identity: ProcessIdentity) -> bool {
     let Ok(process) = (unsafe {
         OpenProcess(
             PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
             false,
-            pid,
+            identity.pid,
         )
     }) else {
         return false;
     };
-    // (SIZE_T)-1 for both limits removes as many pages as possible.
-    let trimmed = unsafe { SetProcessWorkingSetSize(process, usize::MAX, usize::MAX) }.is_ok();
-    let _ = unsafe { CloseHandle(process) };
-    trimmed
+    let process = unsafe { Owned::new(process) };
+    ProcessIdentity::from_handle(identity.pid, *process) == Some(identity)
+        && unsafe { SetProcessWorkingSetSize(*process, usize::MAX, usize::MAX) }.is_ok()
 }
 
 fn available_memory() -> u64 {
@@ -711,77 +605,150 @@ pub(crate) fn is_kept(path: &Path, keep: &[String]) -> bool {
         .any(|kept| game::same_path(Path::new(kept), path))
 }
 
-/// Whether a program stays as it is: the game (`spared`), the launchers and
-/// overlays, and Windows programs, except the ones whose windows are the user's
-/// own to close: File Explorer folders and Store apps such as Settings.
 fn is_protected(
-    pid: u32,
+    identity: ProcessIdentity,
     path: &Path,
-    spared: &HashSet<u32>,
+    spared: &HashSet<ProcessIdentity>,
     windows_dir: &str,
     kind: Kind,
 ) -> bool {
-    let full = path.to_string_lossy().to_lowercase();
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    spared.contains(&pid)
-        || (kind == Kind::Plain && full.starts_with(windows_dir))
-        || PROTECTED.contains(&name.as_str())
+    let full = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    spared.contains(&identity)
+        || (kind == Kind::Plain
+            && full
+                .strip_prefix(windows_dir)
+                .is_some_and(|suffix| suffix.starts_with('\\')))
 }
 
-fn suspend(pid: u32) -> Option<u64> {
-    let process = open(pid)?;
-    let stamp = creation_time(process);
-    let frozen = stamp.is_some() && unsafe { NtSuspendProcess(process) } >= 0;
-    let _ = unsafe { CloseHandle(process) };
-    stamp.filter(|_| frozen)
+fn eligible_process(
+    pid: u32,
+    spared: &HashSet<ProcessIdentity>,
+    windows_dir: &str,
+    kind: Kind,
+) -> Option<(ProcessIdentity, PathBuf)> {
+    if pid == unsafe { GetCurrentProcessId() } {
+        return None;
+    }
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let process = unsafe { Owned::new(process) };
+    let identity = ProcessIdentity::from_handle(pid, *process)?;
+    let path = game::process_path_from_handle(*process)?;
+    let mut critical = BOOL::default();
+    if is_protected(identity, &path, spared, windows_dir, kind)
+        || unsafe { IsProcessCritical(*process, &mut critical) }.is_err()
+        || critical.as_bool()
+        || !same_interactive_user(*process)
+    {
+        return None;
+    }
+    (ProcessIdentity::read(pid) == Some(identity)).then_some((identity, path))
 }
 
-fn resume(frozen: &[(u32, u64)]) {
-    for &(pid, stamp) in frozen {
-        let Some(process) = open(pid) else {
-            continue;
-        };
-        // A reused pid belongs to some other program now; leave it alone.
-        if creation_time(process) == Some(stamp) {
-            let _ = unsafe { NtResumeProcess(process) };
-        }
-        let _ = unsafe { CloseHandle(process) };
+fn query_token(process: HANDLE) -> Option<Owned<HANDLE>> {
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.ok()?;
+    Some(unsafe { Owned::new(token) })
+}
+
+fn token_session(token: HANDLE) -> Option<u32> {
+    let mut session = 0_u32;
+    let mut size = 0;
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenSessionId,
+            Some((&raw mut session).cast()),
+            size_of::<u32>() as u32,
+            &mut size,
+        )
+    }
+    .ok()?;
+    Some(session)
+}
+
+fn token_user(token: HANDLE) -> Option<Vec<usize>> {
+    let mut size = 0;
+    let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut size) };
+    if size < size_of::<TOKEN_USER>() as u32 {
+        return None;
+    }
+    let mut buffer = vec![0_usize; (size as usize).div_ceil(size_of::<usize>())];
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buffer.as_mut_ptr().cast()),
+            size,
+            &mut size,
+        )
+    }
+    .ok()?;
+    Some(buffer)
+}
+
+fn same_interactive_user(process: HANDLE) -> bool {
+    let (Some(ours), Some(theirs)) = (
+        query_token(unsafe { GetCurrentProcess() }),
+        query_token(process),
+    ) else {
+        return false;
+    };
+    let session = token_session(*ours);
+    if session.is_none() || session == Some(0) || token_session(*theirs) != session {
+        return false;
+    }
+    let (Some(ours), Some(theirs)) = (token_user(*ours), token_user(*theirs)) else {
+        return false;
+    };
+    // The TOKEN_USER and its SID are both in this aligned, live buffer.
+    unsafe {
+        EqualSid(
+            (*ours.as_ptr().cast::<TOKEN_USER>()).User.Sid,
+            (*theirs.as_ptr().cast::<TOKEN_USER>()).User.Sid,
+        )
+        .is_ok()
     }
 }
 
-fn open(pid: u32) -> Option<HANDLE> {
-    unsafe {
+fn suspend(identity: ProcessIdentity) -> bool {
+    let Some(process) = open(identity.pid) else {
+        return false;
+    };
+    ProcessIdentity::from_handle(identity.pid, *process) == Some(identity)
+        && unsafe { NtSuspendProcess(*process) } >= 0
+}
+
+fn resume(frozen: &[(u32, u64)]) -> Vec<(u32, u64)> {
+    frozen
+        .iter()
+        .copied()
+        .filter(|&(pid, created)| {
+            let identity = ProcessIdentity { pid, created };
+            let Some(process) = open(pid) else {
+                return ProcessIdentity::read(pid) == Some(identity);
+            };
+            ProcessIdentity::from_handle(pid, *process) == Some(identity)
+                && unsafe { NtResumeProcess(*process) } < 0
+        })
+        .collect()
+}
+
+fn open(pid: u32) -> Option<Owned<HANDLE>> {
+    let process = unsafe {
         OpenProcess(
             PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION,
             false,
             pid,
         )
     }
-    .ok()
-}
-
-fn creation_time(process: HANDLE) -> Option<u64> {
-    let (mut created, mut exited, mut kernel, mut user) = (
-        FILETIME::default(),
-        FILETIME::default(),
-        FILETIME::default(),
-        FILETIME::default(),
-    );
-    unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) }.ok()?;
-    Some(u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime))
+    .ok()?;
+    Some(unsafe { Owned::new(process) })
 }
 
 fn record(frozen: &[(u32, u64)]) -> Result<(), String> {
-    if frozen.is_empty() {
-        return Ok(());
-    }
     let path = gui::recovery_file(SUSPENDED_FILE)
         .ok_or_else(|| "The recovery folder is unavailable.".to_owned())?;
-    fs::write(path, format(frozen))
-        .map_err(|error| format!("Could not save the recovery list: {error}"))
+    gui::write_recovery(&path, &format(frozen))
 }
 
 fn format(frozen: &[(u32, u64)]) -> String {
@@ -805,69 +772,143 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cleanup_requires_a_verified_game_until_the_user_confirms_otherwise() {
+        let session = Session::default();
+        assert!(protected_for_action(&session, &[], true).is_err());
+        assert!(
+            protected_for_action(&session, &[], false)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn cleanup_spares_game_identities_and_the_same_keep_paths_for_each_action() {
+        let make = |pid, path: &str| Target {
+            process: ProcessIdentity { pid, created: 1 },
+            kind: Kind::Plain,
+            exe: PathBuf::from(path),
+            title: path.to_owned(),
+            windows: Vec::new(),
+        };
+        let apps = [
+            make(10, r"D:\game.exe"),
+            make(20, r"D:\Discord.exe"),
+            make(30, r"D:\OBS.exe"),
+        ];
+        let protected = HashSet::from([apps[0].process]);
+        let keep = vec!["d:/discord.EXE".to_owned()];
+        assert_eq!(
+            eligible_targets(&apps, &protected, &keep)
+                .map(|app| app.process.pid)
+                .collect::<Vec<_>>(),
+            [30]
+        );
+    }
+
+    #[test]
+    fn a_disposable_process_stays_frozen_and_resumes_from_its_record() {
+        use std::{
+            os::windows::process::CommandExt,
+            process::{Command, Stdio},
+        };
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        let mut child = Command::new("ping.exe")
+            .args(["-n", "2", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .spawn()
+            .unwrap();
+        let identity = ProcessIdentity::read(child.id()).unwrap();
+        let reused = ProcessIdentity {
+            created: identity.created.saturating_sub(1),
+            ..identity
+        };
+        assert!(!suspend(reused));
+        assert!(suspend(identity));
+        thread::sleep(Duration::from_millis(1600));
+        let stayed_frozen = child.try_wait().unwrap().is_none();
+        let record = format(&[(identity.pid, identity.created)]);
+        let remaining = resume(&parse(&record));
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let exited = child.try_wait().unwrap().is_some();
+        if !exited {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+        assert!(stayed_frozen && remaining.is_empty() && exited);
+    }
+
+    #[test]
+    fn quit_posts_a_close_message_and_leaves_the_window_available_for_a_save_prompt() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, MSG, PM_REMOVE, PeekMessageW, WS_OVERLAPPEDWINDOW,
+        };
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!("Disposable cleanup test"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let process = ProcessIdentity::read(std::process::id()).unwrap();
+        let app = Target {
+            process,
+            kind: Kind::Plain,
+            exe: std::env::current_exe().unwrap(),
+            title: "Disposable cleanup test".to_owned(),
+            windows: vec![(hwnd, process)],
+        };
+        app.request_close(None);
+        let mut message = MSG::default();
+        let received =
+            unsafe { PeekMessageW(&mut message, Some(hwnd), WM_CLOSE, WM_CLOSE, PM_REMOVE) }
+                .as_bool();
+        let still_open = app.owns_window(hwnd, process);
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+        assert!(received && still_open);
+    }
+
+    #[test]
     fn recovery_list_round_trips_and_system_apps_are_protected() {
         let frozen = vec![(4_u32, 133_000_000_000_000_000_u64), (812, 7)];
         assert_eq!(parse(&format(&frozen)), frozen);
         assert!(parse("garbage\n12\n").is_empty());
 
         let windows = r"c:\windows";
-        let spared = HashSet::from([77_u32]);
+        let spared = HashSet::from([ProcessIdentity {
+            pid: 77,
+            created: 1,
+        }]);
         let check = |pid: u32, path: &str| {
-            is_protected(pid, Path::new(path), &spared, windows, Kind::Plain)
+            is_protected(
+                ProcessIdentity { pid, created: 1 },
+                Path::new(path),
+                &spared,
+                windows,
+                Kind::Plain,
+            )
         };
         assert!(check(1, r"C:\Windows\System32\taskmgr.exe"));
-        assert!(check(1, r"C:\Program Files\Discord\Discord.exe"));
+        assert!(!check(1, r"C:\Program Files\Discord\Discord.exe"));
         // The game is spared by pid, whatever its exe is called.
         assert!(check(77, r"D:\Games\Elden\game-shipping.exe"));
         assert!(!check(78, r"D:\Games\Elden\game-shipping.exe"));
         assert!(!check(1, r"C:\Program Files\Notepad++\notepad++.exe"));
-    }
-
-    #[test]
-    fn background_programs_are_lowercase_and_never_protected() {
-        assert!(BACKGROUND.iter().all(|name| {
-            *name == name.to_lowercase() && name.ends_with(".exe") && !PROTECTED.contains(name)
-        }));
-        // Nothing running here is both a background program and this process.
-        let own = HashSet::from([std::process::id()]);
-        assert!(!background(&own, &HashSet::new()).contains(&std::process::id()));
-    }
-
-    #[test]
-    fn a_game_is_found_by_folder_and_children_not_only_by_exe() {
-        let folder = Path::new(r"D:\MXGP 26 - SteamGG.NET\MXGP 26 - SteamGG.NET");
-        assert!(in_folder(
-            Path::new(
-                r"d:/mxgp 26 - steamgg.net/MXGP 26 - SteamGG.NET/MXGP26/Binaries/Win64/MXGP26-Win64-Shipping.exe"
-            ),
-            folder
-        ));
-        // A sibling that merely starts with the same letters is not inside it.
-        assert!(!in_folder(
-            Path::new(r"D:\MXGP 26 - SteamGG.NET\MXGP 26 - SteamGG.NET2\x.exe"),
-            folder
-        ));
-        assert!(!in_folder(Path::new(r"C:\Windows\notepad.exe"), folder));
-
-        let processes: Vec<(u32, u32, String)> = vec![
-            (10, 1, "launcher.exe".into()),
-            (11, 10, "game.exe".into()),
-            (12, 11, "crashreporter.exe".into()),
-            (20, 1, "chrome.exe".into()),
-        ];
-        let family = with_children(HashSet::from([10]), &processes);
-        assert_eq!(family, HashSet::from([10, 11, 12]));
-        assert!(with_children(HashSet::new(), &processes).is_empty());
-    }
-
-    #[test]
-    fn a_game_in_a_drive_root_does_not_spare_the_whole_drive() {
-        let game = Game {
-            exe: Some(PathBuf::from(r"D:\game.exe")),
-            pid: None,
-        };
-        // Only this process could match the exe, and none here is D:\game.exe.
-        assert!(game.spared(false).is_empty());
     }
 
     #[test]
@@ -903,33 +944,32 @@ mod tests {
     }
 
     #[test]
-    fn force_close_lists_become_process_names() {
-        assert_eq!(
-            force_names(" PulseSecure , Grok Bot.exe,, taskmgr.EXE "),
-            ["pulsesecure.exe", "grok bot.exe", "taskmgr.exe"]
-        );
-        assert!(force_names("  ,").is_empty());
-    }
-
-    #[test]
     fn a_working_set_can_be_trimmed_and_memory_is_measured() {
         // Only this test process: the real thing trims everyone else's.
-        assert!(trim(std::process::id()));
+        assert!(trim(ProcessIdentity::read(std::process::id()).unwrap()));
         assert!(available_memory() > 0);
     }
 
     #[test]
-    fn folders_and_store_apps_are_closable_but_launchers_stay_protected() {
+    fn folders_and_store_apps_are_closable() {
         let windows = r"c:\windows";
         let spared = HashSet::new();
-        let protected = |path: &str, kind| is_protected(1, Path::new(path), &spared, windows, kind);
+        let protected = |path: &str, kind| {
+            is_protected(
+                ProcessIdentity { pid: 1, created: 1 },
+                Path::new(path),
+                &spared,
+                windows,
+                kind,
+            )
+        };
         assert!(protected(r"C:\Windows\explorer.exe", Kind::Plain));
         assert!(!protected(r"C:\Windows\explorer.exe", Kind::Folder));
         assert!(!protected(
             r"C:\Windows\ImmersiveControlPanel\SystemSettings.exe",
             Kind::Hosted
         ));
-        assert!(protected(
+        assert!(!protected(
             r"C:\Program Files\WindowsApps\x\XboxPcApp.exe",
             Kind::Hosted
         ));

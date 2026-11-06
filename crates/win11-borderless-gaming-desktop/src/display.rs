@@ -52,7 +52,7 @@ impl fmt::Display for Resolution {
 }
 
 /// A resolution together with its refresh rate in hertz.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Mode {
     pub resolution: Resolution,
     pub refresh: u32,
@@ -412,7 +412,48 @@ pub fn set_mode(
     refresh: Option<u32>,
 ) -> Result<ChangeOutcome, DisplayError> {
     let device = wide(device);
-    let mut mode = current_mode(&device)?;
+    let mode = validated_mode(&device, resolution, refresh)?;
+
+    // Apply dynamically without making the Gaming profile Windows' default.
+    let result =
+        unsafe { ChangeDisplaySettingsExW(pcwstr(&device), Some(&mode), None, CDS_TYPE(0), None) };
+    map_change_result(result).map_err(DisplayError::ApplyFailed)
+}
+
+pub(crate) fn gaming_refresh(
+    device: Option<&str>,
+    target: Resolution,
+    current: u32,
+) -> Result<Option<u32>, DisplayError> {
+    let rates = refresh_rates(device, target);
+    let wide = wide(device);
+    if rates.is_empty() {
+        return Ok(None);
+    }
+    let mut choices = rates
+        .contains(&current)
+        .then_some(current)
+        .into_iter()
+        .chain(rates.into_iter().filter(|&rate| rate != current));
+    let first = choices
+        .next()
+        .expect("at least one advertised refresh rate");
+    let error = match validated_mode(&wide, target, Some(first)) {
+        Ok(_) => return Ok(Some(first)),
+        Err(error) => error,
+    };
+    choices
+        .find(|&rate| validated_mode(&wide, target, Some(rate)).is_ok())
+        .map(Some)
+        .ok_or(error)
+}
+
+fn validated_mode(
+    device: &[u16],
+    resolution: Resolution,
+    refresh: Option<u32>,
+) -> Result<DEVMODEW, DisplayError> {
+    let mut mode = current_mode(device)?;
     mode.dmPelsWidth = resolution.width;
     mode.dmPelsHeight = resolution.height;
     mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
@@ -423,15 +464,10 @@ pub fn set_mode(
 
     // The first call is non-mutating and asks the driver to validate the mode.
     let validation =
-        unsafe { ChangeDisplaySettingsExW(pcwstr(&device), Some(&mode), None, CDS_TEST, None) };
+        unsafe { ChangeDisplaySettingsExW(pcwstr(device), Some(&mode), None, CDS_TEST, None) };
     map_change_result(validation).map_err(DisplayError::ValidationFailed)?;
 
-    // Zero flags apply the mode dynamically. The GUI persists its Desktop and
-    // Gaming profiles itself, so the Gaming profile does not become Windows'
-    // permanent default if the process exits while Gaming mode is active.
-    let result =
-        unsafe { ChangeDisplaySettingsExW(pcwstr(&device), Some(&mode), None, CDS_TYPE(0), None) };
-    map_change_result(result).map_err(DisplayError::ApplyFailed)
+    Ok(mode)
 }
 
 /// Makes the monitor with this stable `id` the primary display.
