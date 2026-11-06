@@ -90,6 +90,20 @@ a maximized or minimized window is restored first), moved onto the chosen monito
 and brought in front of the black covers; it is never launched a second time.
 Some games put their frame back while they load, so for the first minute
 the borderless style is re-applied (a few times at most) when that happens.
+A profile can also use a **shortcut** (`.lnk`) as its launcher: drop the shortcut
+onto the window, or paste its path in the game field. This suits games started through
+Steam or a script, such as a shortcut that runs `cmd /c start ... "Launch
+Game.cmd"`. The app runs the shortcut, then watches for the window that opens
+as a result (a new, game-sized window from a process that is not a launcher or a
+Windows program) and takes it over like any other game. This can take a minute
+or more while a launcher or Steam starts; it waits up to 5 minutes. The game it
+finds is remembered per shortcut, so next time an already-open game is taken
+over at once and never started twice. If the wrong window was found, press
+**Forget** under the profile; if the game was already open the first time, pick
+it once from **Pick from open apps**. A game that Steam starts is not a child of
+the shortcut, so Gaming Mode ends when the game's own processes have quit, not
+when the shortcut's process does.
+
 Profiles can be edited only in Desktop Mode, and a saved monitor that is
 unplugged falls back to the primary one. Games running as administrator cannot be
 changed by this app unless it runs as administrator too; the app says so instead
@@ -161,6 +175,12 @@ maximum (native) resolution in the picker; nothing changes until you press
   tracked, so **Reset** and quitting leave them as they are, and the display is
   marked *(saved)*. Black screen-area covers only exist while the app runs, so
   they cannot be saved and always go away when it quits.
+- **Make primary**, next to the display picker, makes the picked display the
+  Windows primary display in one click (the taskbar, the desktop and overlays such
+  as NVIDIA's move to it; it reads **Primary** and is off for the current one).
+  Windows shifts every display to keep the primary at the top-left, so any
+  black covers are put back on the new positions. It is off in Gaming Mode, which
+  manages the primary display itself and gives the original back.
 - Change one display, then pick the next from the list; changed ones are marked
   *(changed)*
 - **Reset changed displays to native** puts the unsaved ones back at once, and

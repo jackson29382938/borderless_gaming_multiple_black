@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     error::Error,
     fs::{self, OpenOptions},
     io::Write as _,
@@ -268,6 +268,11 @@ struct GameProfile {
     gaming_output_device_id: Option<String>,
 }
 
+/// Shortcuts are remembered by lowercase path: Windows paths ignore case.
+fn shortcut_key(path: &str) -> String {
+    path.trim().to_lowercase()
+}
+
 // ponytail: profiles have no stored name; the exe's file name labels them.
 fn profile_label(profile: &GameProfile, index: usize) -> String {
     Path::new(&profile.exe).file_stem().map_or_else(
@@ -310,6 +315,8 @@ struct Settings {
     gaming_overrides_screen_resolution: bool,
     // Keep the existing on-disk key for the shared Freeze and Quit exceptions.
     quit_keep: Vec<String>,
+    // The game each launcher shortcut led to last time: lowercase .lnk path -> exe.
+    shortcut_games: BTreeMap<String, String>,
     window_transparency: u8,
     tray_close_notice_acknowledged: bool,
 }
@@ -344,6 +351,7 @@ impl Default for Settings {
             reset_resolution_on_quit: true,
             gaming_overrides_screen_resolution: true,
             quit_keep: Vec::new(),
+            shortcut_games: BTreeMap::new(),
             window_transparency: 0,
             tray_close_notice_acknowledged: false,
         }
@@ -776,6 +784,22 @@ fn tool_area_key(id: &str) -> String {
 
 /// Puts a monitor's covers on `area`, relative to the monitor's bounds as they
 /// are now; an inactive area removes them.
+/// Why "Make primary" is unavailable, `None` when it can run. Gaming Mode owns
+/// the primary display (and remembers the one to give back), so it is off there.
+fn primary_switch_blocker(editable: bool, is_primary: bool, trial: bool) -> Option<&'static str> {
+    if !editable {
+        Some(
+            "Unavailable while Gaming Mode is active or switching: it manages the primary display itself.",
+        )
+    } else if is_primary {
+        Some("This display is already the primary display.")
+    } else if trial {
+        Some("Keep or Revert the pending resolution change first.")
+    } else {
+        None
+    }
+}
+
 fn set_tool_area(id: &str, area: area::ScreenArea) -> Result<(), String> {
     let key = tool_area_key(id);
     if !area.is_active() {
@@ -993,6 +1017,10 @@ struct GuiApp {
     game_exit_sender: mpsc::Sender<u32>,
     game_exits: Receiver<u32>,
     watched_pid: Option<u32>,
+    // A launcher shortcut (its path) that has run and whose game has not appeared yet.
+    shortcut_wait: Option<String>,
+    shortcut_sender: mpsc::Sender<game::ShortcutEvent>,
+    shortcut_events: Receiver<game::ShortcutEvent>,
     active_game: Option<game::Session>,
     manual_game: Option<game::Session>,
     cleanup_prompt: Option<(CleanupAction, Vec<game::RunningApp>)>,
@@ -1144,6 +1172,7 @@ impl GuiApp {
         let (game_exit_sender, game_exits) = mpsc::channel();
         let (exit_press_sender, exit_presses) = mpsc::channel();
         let (quit_sender, quit_reports) = mpsc::channel();
+        let (shortcut_sender, shortcut_events) = mpsc::channel();
 
         let mut app = Self {
             settings,
@@ -1176,6 +1205,9 @@ impl GuiApp {
             game_exit_sender,
             game_exits,
             watched_pid: None,
+            shortcut_wait: None,
+            shortcut_sender,
+            shortcut_events,
             active_game: None,
             manual_game: None,
             cleanup_prompt: None,
@@ -1705,12 +1737,23 @@ impl GuiApp {
             .map(|monitor| monitor.id)
     }
 
+    /// The selected profile's game exe; for a launcher shortcut, the game it led to
+    /// last time (none until it has run once).
     fn selected_game_exe(&self) -> Option<String> {
-        self.settings
+        let exe = self
+            .settings
             .selected_profile
             .and_then(|index| self.settings.profiles.get(index))
             .map(|profile| profile.exe.trim().to_owned())
-            .filter(|exe| !exe.is_empty())
+            .filter(|exe| !exe.is_empty())?;
+        if game::is_shortcut(Path::new(&exe)) {
+            self.settings
+                .shortcut_games
+                .get(&shortcut_key(&exe))
+                .cloned()
+        } else {
+            Some(exe)
+        }
     }
 
     fn cleanup_game(&self) -> game::Session {
@@ -1787,17 +1830,19 @@ impl GuiApp {
         }
     }
 
-    /// A dropped .exe fills an empty selected profile, otherwise it becomes a new one.
+    /// A dropped .exe or launcher shortcut fills an empty selected profile,
+    /// otherwise it becomes a new one.
     fn use_dropped_game(&mut self, path: &Path) {
         if self.settings.gaming_mode_active {
             return;
         }
-        if !path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+        if !game::is_shortcut(path)
+            && !path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
         {
             self.errors
-                .push("Drop a game .exe file to save it in a profile.".to_owned());
+                .push("Drop a game .exe or a shortcut (.lnk) to save it in a profile.".to_owned());
             return;
         }
         if self
@@ -1822,6 +1867,51 @@ impl GuiApp {
         else {
             return;
         };
+        if game::is_shortcut(Path::new(&exe)) {
+            self.launch_shortcut(context, exe);
+        } else {
+            self.follow_game(context, PathBuf::from(exe));
+        }
+    }
+
+    /// Runs a launcher shortcut and waits (off the UI thread) for the game it opens.
+    /// The game is followed from `follow_game` once it shows up.
+    fn launch_shortcut(&mut self, context: &egui::Context, lnk: String) {
+        let remembered = self
+            .settings
+            .shortcut_games
+            .get(&shortcut_key(&lnk))
+            .map(PathBuf::from);
+        let sender = self.shortcut_sender.clone();
+        let context = context.clone();
+        game::launch_shortcut(PathBuf::from(&lnk), remembered, move |event| {
+            let _ = sender.send(event);
+            context.request_repaint();
+        });
+        self.shortcut_wait = Some(lnk);
+    }
+
+    /// What the shortcut's worker found: follow the game, or report why not.
+    fn shortcut_finished(&mut self, context: &egui::Context, event: game::ShortcutEvent) {
+        let Some(lnk) = self.shortcut_wait.take() else {
+            return;
+        };
+        if !self.settings.gaming_mode_active {
+            return;
+        }
+        match event {
+            game::ShortcutEvent::Game(exe) => {
+                self.settings
+                    .shortcut_games
+                    .insert(shortcut_key(&lnk), exe.display().to_string());
+                self.follow_game(context, exe);
+            }
+            game::ShortcutEvent::Failed(error) => push_unique_error(&mut self.errors, error),
+        }
+    }
+
+    /// Starts (or adopts, if already open) `exe`, places it and follows it.
+    fn follow_game(&mut self, context: &egui::Context, exe: PathBuf) {
         // Fresh bounds: the resolution change may have moved or resized the monitor.
         let features = self
             .settings
@@ -1839,7 +1929,7 @@ impl GuiApp {
                 keep_in_area: area.is_some(),
             }
         });
-        let started = match game::start(Path::new(&exe), target) {
+        let started = match game::start(&exe, target) {
             Ok(started) => started,
             Err(error) => {
                 self.errors.push(error);
@@ -1849,7 +1939,7 @@ impl GuiApp {
         let pid = started.pid;
         self.errors.extend(started.warning);
         self.active_game = Some(game::Session::new(
-            Some(PathBuf::from(exe)),
+            Some(exe),
             started.root,
             started.job.clone(),
         ));
@@ -2006,6 +2096,8 @@ impl GuiApp {
     /// Ends the follow-up on the current game and gives an adopted window its frame back.
     fn release_game(&mut self) {
         self.watched_pid = None;
+        // stop_guarding below also ends a shortcut worker that is still waiting.
+        self.shortcut_wait = None;
         self.active_game = None;
         self.manual_game = None;
         self.cleanup_prompt = None;
@@ -2085,6 +2177,19 @@ impl GuiApp {
         {
             self.resolution_tool.select(device, native);
         }
+    }
+
+    /// Makes one display primary in Desktop Mode. Windows keeps the primary at
+    /// (0, 0), so every display's bounds shift; the covers are re-placed on them.
+    /// Gaming Mode's own `primary_before_activation` is deliberately left alone.
+    fn make_primary(&mut self, id: &str) {
+        self.errors.clear();
+        if let Err(error) = display::set_primary(id) {
+            push_unique_error(&mut self.errors, format!("Primary display: {error}"));
+        }
+        // Re-read even after a failure: the driver may have moved something.
+        self.refresh_resolution_tool();
+        self.sync_tool_areas();
     }
 
     /// Save keeps the driver changes for good: a pending one counts as kept, and
@@ -2299,6 +2404,7 @@ impl GuiApp {
             .collect();
         let mut selected = self.settings.selected_profile;
         let (mut add, mut remove) = (false, false);
+        let mut forget_shortcut = None;
 
         card(ui, |ui| {
             ui.add_enabled_ui(!gaming_mode, |ui| {
@@ -2349,7 +2455,7 @@ impl GuiApp {
                     ui.add_space(6.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut profile.exe)
-                            .hint_text("Game .exe path (or drop the file here)")
+                            .hint_text("Game .exe or shortcut .lnk (or drop the file here)")
                             .desired_width(f32::INFINITY)
                             .margin(Margin::symmetric(12, 8))
                             .font(FontId::proportional(13.5)),
@@ -2385,6 +2491,44 @@ impl GuiApp {
                     if let Some(exe) = picked {
                         profile.exe = exe.display().to_string();
                     }
+
+                    if game::is_shortcut(Path::new(profile.exe.trim())) {
+                        let key = shortcut_key(&profile.exe);
+                        let remembered = self.settings.shortcut_games.get(&key);
+                        let note = match (remembered, &self.shortcut_wait) {
+                            (_, Some(_)) => {
+                                "Waiting for the game to open from the shortcut…".to_owned()
+                            }
+                            (Some(exe), None) => format!(
+                                "Shortcut opens {}",
+                                Path::new(exe).file_name().map_or_else(
+                                    || exe.clone(),
+                                    |name| name.to_string_lossy().into_owned()
+                                )
+                            ),
+                            (None, None) => {
+                                "Shortcut: the game it opens is remembered after the first run."
+                                    .to_owned()
+                            }
+                        };
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(note).size(12.5).color(TEXT_MUTED));
+                            if remembered.is_some()
+                                && animated_text_button(
+                                    ui,
+                                    "Forget",
+                                    Vec2::new(64.0, 26.0),
+                                    AnimatedButtonTone::Secondary,
+                                    false,
+                                )
+                                .on_hover_text("Forget the remembered game if it was the wrong one")
+                                .clicked()
+                            {
+                                forget_shortcut = Some(key.clone());
+                            }
+                        });
+                    }
                 }
 
                 ui.add_space(6.0);
@@ -2403,6 +2547,10 @@ impl GuiApp {
                     });
             });
         });
+
+        if let Some(key) = forget_shortcut {
+            self.settings.shortcut_games.remove(&key);
+        }
 
         // Monitor changes first: they reload the modes a profile switch would also reload.
         if self.settings.gaming_monitor_id != previous_monitor {
@@ -2798,6 +2946,7 @@ impl GuiApp {
     /// changed in turn and one button puts them all back to native.
     fn show_resolution_tool(&mut self, ui: &mut egui::Ui, gaming_mode: bool) {
         const GAP: f32 = 8.0;
+        const PRIMARY_BUTTON: Vec2 = Vec2::new(112.0, 34.0);
         let monitors = self.display.monitors.clone();
         let monitor = self.tool_monitor();
         let device = monitor.as_ref().map(|monitor| monitor.device.clone());
@@ -2809,6 +2958,7 @@ impl GuiApp {
         let mut quit_reset = self.settings.reset_resolution_on_quit;
         let mut gaming_overrides = self.settings.gaming_overrides_screen_resolution;
         let (mut apply, mut reset, mut save, mut keep) = (false, false, false, None);
+        let mut switch_primary = false;
 
         card(ui, |ui| {
             egui::CollapsingHeader::new(RichText::new("Screen resolution").size(15.0).strong())
@@ -2842,34 +2992,55 @@ impl GuiApp {
 
                     // Switching displays keeps a pending change, so one can be
                     // changed, then the next, then both reset together.
-                    ui.add_enabled_ui(editable, |ui| {
-                        ui.scope(|ui| {
-                            style_resolution_combo(ui);
-                            let text = monitor
-                                .as_ref()
-                                .map_or("No display found", |monitor| monitor.label.as_str());
-                            egui::ComboBox::from_id_salt("screen-display-combo")
-                                .width(ui.available_width())
-                                .selected_text(
-                                    RichText::new(text).size(13.5).color(Color32::WHITE),
-                                )
-                                .popup_style(resolution_combo_popup_style())
-                                .show_ui(ui, |ui| {
-                                    for monitor in &monitors {
-                                        let label = if tool.touched(&monitor.id).is_some() {
-                                            format!("{}  (changed)", monitor.label)
-                                        } else if tool.saved.contains(&monitor.id) {
-                                            format!("{}  (saved)", monitor.label)
-                                        } else {
-                                            monitor.label.clone()
-                                        };
-                                        ui.selectable_value(
-                                            &mut picked,
-                                            Some(monitor.id.clone()),
-                                            label,
-                                        );
-                                    }
-                                });
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = GAP;
+                        let combo_width = ui.available_width() - PRIMARY_BUTTON.x - GAP;
+                        ui.add_enabled_ui(editable, |ui| {
+                            ui.scope(|ui| {
+                                style_resolution_combo(ui);
+                                let text = monitor
+                                    .as_ref()
+                                    .map_or("No display found", |monitor| monitor.label.as_str());
+                                egui::ComboBox::from_id_salt("screen-display-combo")
+                                    .width(combo_width)
+                                    .selected_text(
+                                        RichText::new(text).size(13.5).color(Color32::WHITE),
+                                    )
+                                    .popup_style(resolution_combo_popup_style())
+                                    .show_ui(ui, |ui| {
+                                        for monitor in &monitors {
+                                            let label = if tool.touched(&monitor.id).is_some() {
+                                                format!("{}  (changed)", monitor.label)
+                                            } else if tool.saved.contains(&monitor.id) {
+                                                format!("{}  (saved)", monitor.label)
+                                            } else {
+                                                monitor.label.clone()
+                                            };
+                                            ui.selectable_value(
+                                                &mut picked,
+                                                Some(monitor.id.clone()),
+                                                label,
+                                            );
+                                        }
+                                    });
+                            });
+                        });
+                        let is_primary = monitor.as_ref().is_none_or(|monitor| monitor.primary);
+                        let blocker =
+                            primary_switch_blocker(editable, is_primary, tool.trial.is_some());
+                        ui.add_enabled_ui(blocker.is_none(), |ui| {
+                            let tone = if is_primary {
+                                AnimatedButtonTone::Secondary
+                            } else {
+                                AnimatedButtonTone::Primary
+                            };
+                            let label = if is_primary { "Primary" } else { "Make primary" };
+                            let response = animated_text_button(ui, label, PRIMARY_BUTTON, tone, false)
+                                .on_hover_text("Makes this the primary display: Windows puts the taskbar and desktop there, and overlays such as NVIDIA's appear on it.");
+                            switch_primary = response.clicked();
+                            if let Some(reason) = blocker {
+                                response.on_disabled_hover_text(reason);
+                            }
                         });
                     });
 
@@ -3064,6 +3235,9 @@ impl GuiApp {
             && self.resolution_tool.resolution != previous
         {
             self.resolution_tool.select(device.as_deref(), resolution);
+        }
+        if switch_primary && let Some(id) = &previous_id {
+            self.make_primary(id);
         }
         if apply {
             self.apply_resolution_tool(ui.ctx());
@@ -3401,6 +3575,10 @@ impl eframe::App for GuiApp {
                     self.request_mode_toggle(context, now);
                 }
             }
+        }
+
+        while let Ok(event) = self.shortcut_events.try_recv() {
+            self.shortcut_finished(context, event);
         }
 
         while let Ok(report) = self.quit_reports.try_recv() {
@@ -5237,6 +5415,14 @@ mod tests {
             primary,
             bounds: display::Bounds::default(),
         }
+    }
+
+    #[test]
+    fn make_primary_only_runs_for_a_secondary_display_in_desktop_mode() {
+        assert_eq!(primary_switch_blocker(true, false, false), None);
+        assert!(primary_switch_blocker(false, false, false).is_some());
+        assert!(primary_switch_blocker(true, true, false).is_some());
+        assert!(primary_switch_blocker(true, false, true).is_some());
     }
 
     #[test]

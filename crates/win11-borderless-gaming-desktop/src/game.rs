@@ -2,7 +2,10 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::{OsString, c_void},
     mem::{offset_of, size_of},
-    os::windows::{ffi::OsStringExt, io::AsRawHandle},
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        io::AsRawHandle,
+    },
     path::{Path, PathBuf},
     process::{Child, Command},
     sync::{
@@ -19,6 +22,10 @@ use windows::{
             CloseHandle, E_ACCESSDENIED, ERROR_MORE_DATA, FILETIME, HANDLE, HWND, LPARAM, RECT,
         },
         Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+        System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+            CoUninitialize, IPersistFile, STGM_READ,
+        },
         System::Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
             TH32CS_SNAPPROCESS,
@@ -31,24 +38,29 @@ use windows::{
             JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
             QueryInformationJobObject, SetInformationJobObject,
         },
+        System::SystemInformation::GetSystemTimeAsFileTime,
         System::Threading::{
             AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, GetProcessTimes, INFINITE,
             OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
             PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
         },
+        UI::Shell::{
+            IShellLinkW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
+            ShellLink,
+        },
         UI::WindowsAndMessaging::{
             EnumChildWindows, EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
             GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
             GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic,
-            IsWindow, IsWindowVisible, IsZoomed, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-            SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
-            SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, SwitchToThisWindow,
-            WINDOWPLACEMENT, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME,
-            WS_EX_STATICEDGE, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-            WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+            IsWindow, IsWindowVisible, IsZoomed, SW_RESTORE, SW_SHOWNORMAL, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+            SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow,
+            SwitchToThisWindow, WINDOWPLACEMENT, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE,
+            WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE,
+            WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
         },
     },
-    core::{BOOL, PCWSTR, PWSTR},
+    core::{BOOL, Interface, PCWSTR, PWSTR},
 };
 
 use crate::display::Bounds;
@@ -605,6 +617,199 @@ pub fn start(exe: &Path, target: Option<WindowTarget>) -> Result<Started, String
     })
 }
 
+/// What running a launcher shortcut came to.
+#[derive(Debug)]
+pub enum ShortcutEvent {
+    /// The game that is running, or that appeared after the shortcut ran.
+    Game(PathBuf),
+    Failed(String),
+}
+
+/// Programs a shortcut passes through on the way to the game: launchers and
+/// terminals outside the Windows folder (cmd, scripts and the shell live inside it).
+const LAUNCHER_PROCESSES: [&str; 16] = [
+    "battle.net.exe",
+    "ealauncher.exe",
+    "eadesktop.exe",
+    "epicgameslauncher.exe",
+    "epicwebhelper.exe",
+    "galaxyclient.exe",
+    "gameoverlayui.exe",
+    "openconsole.exe",
+    "pwsh.exe",
+    "steam.exe",
+    "steamerrorreporter.exe",
+    "steamservice.exe",
+    "steamwebhelper.exe",
+    "ubisoftconnect.exe",
+    "upc.exe",
+    "windowsterminal.exe",
+];
+
+/// Smaller windows are splash screens, login boxes and dialogs, not the game.
+const MIN_GAME_AREA: i64 = 640 * 360;
+/// Account switches and first-run updates make a launcher slow; this is the ceiling.
+const SHORTCUT_TIMEOUT: Duration = Duration::from_secs(300);
+
+pub fn is_shortcut(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"))
+}
+
+fn is_launcher(exe: &Path) -> bool {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+    let lower = exe.to_string_lossy().to_lowercase();
+    lower.starts_with(&root.to_lowercase())
+        || exe.file_name().is_some_and(|name| {
+            LAUNCHER_PROCESSES.contains(&name.to_string_lossy().to_lowercase().as_str())
+        })
+}
+
+fn wide(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain(Some(0)).collect()
+}
+
+/// Where a shortcut points, or `None` when that is not a file (a Store app).
+fn shortcut_target(lnk: &Path) -> Result<Option<PathBuf>, String> {
+    let fail = |error: windows::core::Error| format!("Shortcut {}: {error}", lnk.display());
+    let link: IShellLinkW =
+        unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.map_err(fail)?;
+    let file: IPersistFile = link.cast().map_err(fail)?;
+    unsafe { file.Load(PCWSTR(wide(lnk).as_ptr()), STGM_READ) }.map_err(fail)?;
+    let mut buffer = [0_u16; 1024];
+    // A target the shell cannot express as a path leaves the buffer empty.
+    let _ = unsafe { link.GetPath(&mut buffer, std::ptr::null_mut(), 0) };
+    let len = buffer.iter().position(|&unit| unit == 0).unwrap_or(0);
+    Ok((len > 0).then(|| PathBuf::from(OsString::from_wide(&buffer[..len]))))
+}
+
+/// Opens `path` the way a double click does, so a shortcut keeps its arguments,
+/// working folder and window state.
+fn shell_open(path: &Path) -> Result<(), String> {
+    let file = wide(path);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpFile: PCWSTR(file.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut info) }
+        .map_err(|error| format!("Could not run {}: {error}", path.display()))
+}
+
+/// The game among new windows `(exe, area)`: an exe we already expect first, then
+/// the biggest window.
+fn pick_game(windows: &[(PathBuf, i64)], expected: &[PathBuf]) -> Option<PathBuf> {
+    windows
+        .iter()
+        .max_by_key(|(exe, area)| (expected.iter().any(|known| same_path(known, exe)), *area))
+        .map(|(exe, _)| exe.clone())
+}
+
+/// Windows that opened after `launched` (a FILETIME), from programs that are not
+/// launchers or shells and big enough to be a game.
+fn new_game(launched: u64, expected: &[PathBuf]) -> Option<PathBuf> {
+    let own = unsafe { GetCurrentProcessId() };
+    let windows = top_level_windows()
+        .into_iter()
+        .filter(|window| {
+            window.pid != own && window.area >= MIN_GAME_AREA && is_app_window(window.hwnd)
+        })
+        .filter_map(|window| {
+            if ProcessIdentity::read(window.pid)?.created < launched {
+                return None;
+            }
+            let exe = process_path(window.pid).filter(|exe| !is_launcher(exe))?;
+            Some((exe, window.area))
+        })
+        .collect::<Vec<_>>();
+    pick_game(&windows, expected)
+}
+
+fn run_shortcut(
+    lnk: &Path,
+    remembered: Option<PathBuf>,
+    placement_id: u32,
+) -> Option<ShortcutEvent> {
+    let failed = |message: String| Some(ShortcutEvent::Failed(message));
+    if !lnk.is_file() {
+        return failed(format!("The shortcut {} was not found.", lnk.display()));
+    }
+    let target = match shortcut_target(lnk) {
+        Ok(target) => target,
+        Err(error) => return failed(error),
+    };
+    if let Some(missing) = target.as_ref().filter(|target| !target.exists()) {
+        return failed(format!(
+            "The shortcut {} points to {}, which does not exist.",
+            lnk.display(),
+            missing.display()
+        ));
+    }
+    // The game this shortcut led to last time, or the shortcut's own target when
+    // that is the game itself.
+    let expected = remembered
+        .into_iter()
+        .chain(target.filter(|target| !is_launcher(target)))
+        .collect::<Vec<_>>();
+    // Never start a second copy of a game that is already up.
+    if let Some(running) = expected.iter().find(|exe| !copies(exe).is_empty()) {
+        return Some(ShortcutEvent::Game(running.clone()));
+    }
+
+    let now = unsafe { GetSystemTimeAsFileTime() };
+    let launched = u64::from(now.dwHighDateTime) << 32 | u64::from(now.dwLowDateTime);
+    if let Err(error) = shell_open(lnk) {
+        return failed(error);
+    }
+    // ponytail: the first window of a program that is not a launcher and stays the
+    // pick for two polls is taken for the game; a long-lived splash screen of
+    // another exe would win, and "Forget" in the profile clears a wrong memory.
+    let mut previous = None;
+    let deadline = Instant::now() + SHORTCUT_TIMEOUT;
+    while Instant::now() < deadline {
+        thread::sleep(POLL_INTERVAL);
+        if PLACEMENT.load(Ordering::SeqCst) != placement_id {
+            return None;
+        }
+        let found = new_game(launched, &expected);
+        if found.is_some() && found == previous {
+            return found.map(ShortcutEvent::Game);
+        }
+        previous = found;
+    }
+    failed(format!(
+        "No game window appeared within {} minutes of running {}. If the game was already open, \
+         pick it from the open apps once.",
+        SHORTCUT_TIMEOUT.as_secs() / 60,
+        lnk.display()
+    ))
+}
+
+/// Runs the launcher shortcut `lnk` and reports, through `report`, the game it
+/// leads to. The game is not a child of the shortcut (a Steam account switch, a
+/// launcher, a `start` stub), so the windows that open afterwards are watched.
+/// `remembered` is the game a previous run found. Stopped by `stop_guarding`.
+pub fn launch_shortcut(
+    lnk: PathBuf,
+    remembered: Option<PathBuf>,
+    report: impl FnOnce(ShortcutEvent) + Send + 'static,
+) {
+    let placement_id = PLACEMENT.fetch_add(1, Ordering::SeqCst) + 1;
+    thread::spawn(move || {
+        // The shell needs a single-threaded apartment; RPC_E_CHANGED_MODE needs no undo.
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+        let event = run_shortcut(&lnk, remembered, placement_id);
+        if com {
+            unsafe { CoUninitialize() };
+        }
+        if let Some(event) = event {
+            report(event);
+        }
+    });
+}
+
 /// Resolves the shipping executable next to a standard Unreal root launcher.
 fn unreal_launcher_target(exe: &Path) -> Option<PathBuf> {
     let stem = exe.file_stem()?.to_str()?;
@@ -1093,6 +1298,108 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
+
+    /// Writes a shortcut the way Explorer does. COM stays initialized on the test thread.
+    fn make_shortcut(lnk: &Path, target: &Path, arguments: &str) {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let link: IShellLinkW =
+            unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) }.unwrap();
+        unsafe {
+            link.SetPath(PCWSTR(wide(target).as_ptr())).unwrap();
+            link.SetArguments(PCWSTR(wide(Path::new(arguments)).as_ptr()))
+                .unwrap();
+            let file: IPersistFile = link.cast().unwrap();
+            file.Save(PCWSTR(wide(lnk).as_ptr()), true).unwrap();
+        }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("bg-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_shortcut_game_is_the_expected_exe_then_the_biggest_new_window() {
+        let window = |exe: &str, area| (PathBuf::from(exe), area);
+        let windows = [window(r"C:\g\small.exe", 10), window(r"C:\g\BIG.exe", 99)];
+        assert_eq!(
+            pick_game(&windows, &[PathBuf::from(r"c:\G\Small.exe")]),
+            Some(PathBuf::from(r"C:\g\small.exe"))
+        );
+        assert_eq!(
+            pick_game(&windows, &[]),
+            Some(PathBuf::from(r"C:\g\BIG.exe"))
+        );
+        assert_eq!(pick_game(&[], &[PathBuf::from("x.exe")]), None);
+    }
+
+    #[test]
+    fn a_shortcut_is_read_back_and_a_missing_one_is_reported() {
+        let dir = temp_dir("shortcut");
+        let (lnk, cmd) = (
+            dir.join("MX Bikes.LNK"),
+            Path::new(r"C:\Windows\System32\cmd.exe"),
+        );
+        make_shortcut(&lnk, cmd, r#"/c start "" /min "C:\x\Launch.cmd""#);
+        let target = shortcut_target(&lnk).unwrap().unwrap();
+        let missing = run_shortcut(&dir.join("gone.lnk"), None, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(same_path(&target, cmd));
+        assert!(is_shortcut(&lnk) && !is_shortcut(cmd));
+        // cmd is the stub, never the game; a Steam helper is a launcher too.
+        assert!(is_launcher(cmd) && is_launcher(Path::new(r"D:\Steam\steamwebhelper.exe")));
+        assert!(!is_launcher(Path::new(r"D:\Steam\mxbikes.exe")));
+        assert!(matches!(missing, Some(ShortcutEvent::Failed(_))));
+    }
+
+    /// End to end like MX Bikes.lnk: shortcut -> `cmd /c start /min` -> a program
+    /// (a copy of PowerShell standing in for the game) that opens a window later.
+    /// Run with `cargo test -- --ignored`.
+    #[test]
+    #[ignore = "opens a window"]
+    fn a_shortcut_leads_to_the_game_that_opens() {
+        let dir = temp_dir("lead");
+        let (lnk, exe, script) = (
+            dir.join("Game.lnk"),
+            dir.join("bgtest-game.exe"),
+            dir.join("window.ps1"),
+        );
+        std::fs::copy(
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            &exe,
+        )
+        .unwrap();
+        std::fs::write(
+            &script,
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             Start-Sleep 3; $f = New-Object Windows.Forms.Form; $f.Width = 800; \
+             $f.Height = 600; [Windows.Forms.Application]::Run($f)",
+        )
+        .unwrap();
+        make_shortcut(
+            &lnk,
+            Path::new(r"C:\Windows\System32\cmd.exe"),
+            &format!(
+                r#"/c start "" /min "{}" -NoProfile -WindowStyle Hidden -File "{}""#,
+                exe.display(),
+                script.display()
+            ),
+        );
+        let id = PLACEMENT.fetch_add(1, Ordering::SeqCst) + 1;
+        let event = run_shortcut(&lnk, None, id);
+        let _ = Command::new("taskkill")
+            .args(["/F", "/IM", "bgtest-game.exe"])
+            .output();
+        thread::sleep(Duration::from_millis(500));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            matches!(&event, Some(ShortcutEvent::Game(found)) if same_path(found, &exe)),
+            "{event:?}"
+        );
+    }
 
     #[test]
     fn game_ancestry_covers_late_children_but_rejects_a_reused_parent_pid() {
