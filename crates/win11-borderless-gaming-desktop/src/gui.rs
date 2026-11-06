@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     error::Error,
     fs::{self, OpenOptions},
     io::Write as _,
@@ -999,7 +1000,8 @@ struct GuiApp {
     auto_freeze_applied: bool,
     observed_game: Option<game::ProcessIdentity>,
     missing_game_polls: u8,
-    tuned_game: Option<game::ProcessIdentity>,
+    // Every game process already raised to Above normal.
+    tuned_games: HashSet<game::ProcessIdentity>,
     last_ac_status: Option<bool>,
     game_undo: Option<game::Undo>,
     // Held only while Gaming Mode is on, so a game can be left without alt-tabbing.
@@ -1181,7 +1183,7 @@ impl GuiApp {
             auto_freeze_applied: false,
             observed_game: None,
             missing_game_polls: 0,
-            tuned_game: None,
+            tuned_games: HashSet::new(),
             last_ac_status: None,
             game_undo: None,
             exit_hotkey: None,
@@ -1856,7 +1858,7 @@ impl GuiApp {
         self.auto_freeze_applied = false;
         self.observed_game = None;
         self.missing_game_polls = 0;
-        self.tuned_game = None;
+        self.tuned_games.clear();
         self.last_ac_status = None;
         let sender = self.game_exit_sender.clone();
         let context = context.clone();
@@ -1915,7 +1917,8 @@ impl GuiApp {
         }
         self.next_boost_check = now + INTERVAL;
         context.request_repaint_after(INTERVAL);
-        let owner = game.resolve().window_owner;
+        let resolved = game.resolve();
+        let owner = resolved.window_owner;
         let stable_owner =
             owner.is_some() && owner == self.observed_game && self.missing_game_polls == 0;
         if let Some(owner) = owner {
@@ -1936,12 +1939,22 @@ impl GuiApp {
             self.observed_game
                 .filter(|game| game::ProcessIdentity::read(game.pid) == Some(*game))
         });
-        if priority && self.tuned_game != running {
-            let result = running.map_or_else(perf::release_priority, perf::prioritize);
-            if let Err(error) = result {
+        if priority {
+            // The exe that was started and the exe that actually runs are often not
+            // the same (a launcher hands off to the real game), so raise every
+            // process of the game, including ones it starts later.
+            for &identity in resolved.family.difference(&self.tuned_games) {
+                if let Err(error) = perf::prioritize(identity) {
+                    push_unique_error(&mut self.errors, error);
+                }
+            }
+            if resolved.family.is_empty()
+                && !self.tuned_games.is_empty()
+                && let Err(error) = perf::release_priority()
+            {
                 push_unique_error(&mut self.errors, error);
             }
-            self.tuned_game = running;
+            self.tuned_games = resolved.family;
         }
         if power {
             let on_ac = running.is_some() && perf::on_ac_power();
@@ -2468,7 +2481,7 @@ impl GuiApp {
                     "Boost game CPU priority",
                 )
                 .on_hover_text(
-                    "Temporarily raises the verified game process to Above normal priority.",
+                    "Temporarily raises the game to Above normal priority: the exe you started, the exe that actually runs when a launcher hands off to it, and the helpers they start.",
                 );
                 accent_checkbox(ui, &mut self.settings.features.auto_freeze, "Auto-freeze other apps")
                     .on_hover_text("Freeze eligible apps after the game window appears. Resume them when the game exits.");

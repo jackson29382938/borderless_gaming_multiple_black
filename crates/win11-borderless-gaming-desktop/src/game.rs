@@ -93,6 +93,10 @@ pub(crate) struct Session {
 }
 
 pub(crate) struct GameProcesses {
+    /// The game itself: the exe that was started, the exe that actually runs
+    /// (often another one, started by a launcher) and what they spawned.
+    pub family: HashSet<ProcessIdentity>,
+    /// The family plus the launchers that started it.
     pub protected: HashSet<ProcessIdentity>,
     pub window_owner: Option<ProcessIdentity>,
 }
@@ -227,6 +231,7 @@ impl Session {
             }
         }
         GameProcesses {
+            family: family.into_values().collect(),
             protected: protected.into_values().collect(),
             window_owner,
         }

@@ -1,6 +1,6 @@
 //! Temporary game CPU priority and optional AC-only power tuning.
 
-use std::{fs, ptr};
+use std::{fs, path::Path, ptr};
 
 use windows::{
     Win32::{
@@ -56,8 +56,16 @@ pub(crate) fn power_high() -> Result<(), String> {
     }
 }
 
+/// Raises one verified game process. Call it for every process of the game (the
+/// starting exe, the exe that actually runs, their helpers): each is recorded on
+/// its own line, so `release_priority` can put every one of them back.
 pub(crate) fn prioritize(identity: ProcessIdentity) -> Result<(), String> {
-    release_priority()?;
+    let path = gui::recovery_file(PRIORITY_FILE)
+        .ok_or("Game CPU priority: the recovery folder is unavailable.")?;
+    raise(identity, &path)
+}
+
+fn raise(identity: ProcessIdentity, path: &Path) -> Result<(), String> {
     let process = unsafe {
         OpenProcess(
             PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -83,69 +91,88 @@ pub(crate) fn prioritize(identity: ProcessIdentity) -> Result<(), String> {
     {
         return Ok(());
     }
-    let path = gui::recovery_file(PRIORITY_FILE)
-        .ok_or("Game CPU priority: the recovery folder is unavailable.")?;
+    // Record first, so a crash between the two steps still restores the process.
+    let previous = fs::read_to_string(path).unwrap_or_default();
     gui::write_recovery(
-        &path,
-        &format!("{} {} {original}", identity.pid, identity.created),
+        path,
+        &format!(
+            "{previous}{} {} {original}\n",
+            identity.pid, identity.created
+        ),
     )?;
     if let Err(error) = unsafe { SetPriorityClass(*process, ABOVE_NORMAL_PRIORITY_CLASS) } {
-        let _ = fs::remove_file(path);
+        if previous.is_empty() {
+            let _ = fs::remove_file(path);
+        } else {
+            let _ = gui::write_recovery(path, &previous);
+        }
         return Err(format!("Game CPU priority: {error}"));
     }
     Ok(())
 }
 
+/// Puts every raised game process back, one recovery line each. Processes that
+/// exited, or whose priority changed since, are left alone.
 pub(crate) fn release_priority() -> Result<(), String> {
     restore_record(PRIORITY_FILE, |text| {
-        let mut fields = text.split_whitespace();
-        let malformed = || "Game CPU priority: invalid recovery record.".to_owned();
-        let pid = fields
-            .next()
-            .and_then(|value| value.parse().ok())
-            .ok_or_else(malformed)?;
-        let created = fields
-            .next()
-            .and_then(|value| value.parse().ok())
-            .ok_or_else(malformed)?;
-        let original = fields
-            .next()
-            .and_then(|value| value.parse().ok())
-            .ok_or_else(malformed)?;
-        if ![
-            IDLE_PRIORITY_CLASS.0,
-            BELOW_NORMAL_PRIORITY_CLASS.0,
-            NORMAL_PRIORITY_CLASS.0,
-        ]
-        .contains(&original)
-        {
-            return Err(malformed());
-        }
-        let identity = ProcessIdentity { pid, created };
-        let process = match unsafe {
-            OpenProcess(
-                PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
-                false,
-                pid,
-            )
-        } {
-            Ok(process) => unsafe { Owned::new(process) },
-            Err(error) if error.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Ok(()),
-            Err(error) => return Err(format!("Could not restore game CPU priority: {error}")),
-        };
-        if ProcessIdentity::from_handle(pid, *process) != Some(identity) {
-            return Ok(());
-        }
-        match unsafe { GetPriorityClass(*process) } {
-            0 => Err("Could not read the game’s priority during restore.".to_owned()),
-            current if current == ABOVE_NORMAL_PRIORITY_CLASS.0 => {
-                unsafe { SetPriorityClass(*process, PROCESS_CREATION_FLAGS(original)) }
-                    .map_err(|error| format!("Could not restore game CPU priority: {error}"))
-            }
-            // A priority changed by the user or game since then stays in effect.
-            _ => Ok(()),
-        }
+        text.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(restore_priority)
+            // Restore every process even after a failure, then report the first one.
+            .collect::<Vec<_>>()
+            .into_iter()
+            .collect()
     })
+}
+
+fn restore_priority(line: &str) -> Result<(), String> {
+    let mut fields = line.split_whitespace();
+    let malformed = || "Game CPU priority: invalid recovery record.".to_owned();
+    let pid = fields
+        .next()
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(malformed)?;
+    let created = fields
+        .next()
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(malformed)?;
+    let original = fields
+        .next()
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(malformed)?;
+    if ![
+        IDLE_PRIORITY_CLASS.0,
+        BELOW_NORMAL_PRIORITY_CLASS.0,
+        NORMAL_PRIORITY_CLASS.0,
+    ]
+    .contains(&original)
+    {
+        return Err(malformed());
+    }
+    let identity = ProcessIdentity { pid, created };
+    let process = match unsafe {
+        OpenProcess(
+            PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        )
+    } {
+        Ok(process) => unsafe { Owned::new(process) },
+        Err(error) if error.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Ok(()),
+        Err(error) => return Err(format!("Could not restore game CPU priority: {error}")),
+    };
+    if ProcessIdentity::from_handle(pid, *process) != Some(identity) {
+        return Ok(());
+    }
+    match unsafe { GetPriorityClass(*process) } {
+        0 => Err("Could not read the game’s priority during restore.".to_owned()),
+        current if current == ABOVE_NORMAL_PRIORITY_CLASS.0 => {
+            unsafe { SetPriorityClass(*process, PROCESS_CREATION_FLAGS(original)) }
+                .map_err(|error| format!("Could not restore game CPU priority: {error}"))
+        }
+        // A priority changed by the user or game since then stays in effect.
+        _ => Ok(()),
+    }
 }
 
 pub(crate) fn release_power() -> Result<(), String> {
@@ -222,5 +249,44 @@ mod tests {
         assert_eq!(decode(&encode(ULTIMATE)), Some(ULTIMATE));
         assert_eq!(decode("not a guid"), None);
         assert!(active_scheme().is_some());
+    }
+
+    /// The launcher and the exe it starts are both raised, then both put back.
+    #[test]
+    fn every_game_process_is_raised_and_restored() {
+        use std::process::{Command, Stdio};
+        let spawn = || {
+            Command::new("ping")
+                .args(["-n", "30", "127.0.0.1"])
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let (mut launcher, mut game) = (spawn(), spawn());
+        let class = |pid| {
+            let process =
+                unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.unwrap();
+            let process = unsafe { Owned::new(process) };
+            unsafe { GetPriorityClass(*process) }
+        };
+        let before = class(game.id());
+        let path = std::env::temp_dir().join(format!("bg-priority-{}.txt", launcher.id()));
+        for child in [&launcher, &game] {
+            raise(ProcessIdentity::read(child.id()).unwrap(), &path).unwrap();
+        }
+        let record = fs::read_to_string(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        let raised = (class(launcher.id()), class(game.id()));
+        let restored = record.lines().map(restore_priority).collect::<Vec<_>>();
+        let after = (class(launcher.id()), class(game.id()));
+        let _ = (launcher.kill(), game.kill());
+
+        assert_eq!(record.lines().count(), 2);
+        assert_eq!(
+            raised,
+            (ABOVE_NORMAL_PRIORITY_CLASS.0, ABOVE_NORMAL_PRIORITY_CLASS.0)
+        );
+        assert!(restored.iter().all(Result::is_ok));
+        assert_eq!(after, (before, before));
     }
 }

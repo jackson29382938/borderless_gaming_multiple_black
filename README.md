@@ -205,9 +205,12 @@ running game or confirm that no game is running.
 
 ### Game performance
 
-- **Boost game CPU priority** temporarily raises the verified game process to
-  Above normal. The previous priority is restored if the game is still running
-  when you leave Gaming Mode.
+- **Boost game CPU priority** temporarily raises the game to Above normal. That
+  covers the exe you started, the exe that actually runs when a launcher hands
+  off to it (such as `MXGP26.exe` starting `MXGP26-Win64-Shipping.exe`) and any
+  helper they start later, found by process family rather than by name. Each
+  process's previous priority is restored if it is still running when you leave
+  Gaming Mode.
 - **Auto-freeze other apps** is off by default. Turn it on per profile to freeze
   eligible apps once the game window is verified. It uses the same **Keep open**
   rules and resumes apps when the game exits or Desktop Mode returns.
