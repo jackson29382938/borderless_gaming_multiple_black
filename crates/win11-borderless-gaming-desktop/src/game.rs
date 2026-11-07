@@ -63,7 +63,10 @@ use windows::{
     core::{BOOL, Interface, PCWSTR, PWSTR},
 };
 
-use crate::display::Bounds;
+use crate::{
+    boost::{GpuMeter, gpu_load},
+    display::Bounds,
+};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct ProcessIdentity {
@@ -698,33 +701,188 @@ fn shell_open(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("Could not run {}: {error}", path.display()))
 }
 
-/// The game among new windows `(exe, area)`: an exe we already expect first, then
-/// the biggest window.
-fn pick_game(windows: &[(PathBuf, i64)], expected: &[PathBuf]) -> Option<PathBuf> {
-    windows
-        .iter()
-        .max_by_key(|(exe, area)| (expected.iter().any(|known| same_path(known, exe)), *area))
-        .map(|(exe, _)| exe.clone())
+/// Each program that opened a window after `launched` (a FILETIME) with the area of
+/// its biggest one. Launchers, shells and windows too small for a game are skipped.
+fn new_windows(launched: u64) -> Vec<(PathBuf, i64)> {
+    let own = unsafe { GetCurrentProcessId() };
+    let mut programs: Vec<(PathBuf, i64)> = Vec::new();
+    let windows = top_level_windows().into_iter().filter(|window| {
+        window.pid != own && window.area >= MIN_GAME_AREA && is_app_window(window.hwnd)
+    });
+    for window in windows {
+        let Some(created) = ProcessIdentity::read(window.pid).map(|process| process.created) else {
+            continue;
+        };
+        let Some(exe) = process_path(window.pid).filter(|exe| !is_launcher(exe)) else {
+            continue;
+        };
+        if created < launched {
+            continue;
+        }
+        match programs
+            .iter_mut()
+            .find(|(known, _)| same_path(known, &exe))
+        {
+            Some(program) => program.1 = program.1.max(window.area),
+            None => programs.push((exe, window.area)),
+        }
+    }
+    programs
 }
 
-/// Windows that opened after `launched` (a FILETIME), from programs that are not
-/// launchers or shells and big enough to be a game.
-fn new_game(launched: u64, expected: &[PathBuf]) -> Option<PathBuf> {
-    let own = unsafe { GetCurrentProcessId() };
-    let windows = top_level_windows()
-        .into_iter()
-        .filter(|window| {
-            window.pid != own && window.area >= MIN_GAME_AREA && is_app_window(window.hwnd)
-        })
-        .filter_map(|window| {
-            if ProcessIdentity::read(window.pid)?.created < launched {
-                return None;
+/// A program with a game-sized window, and how hard it has worked since it opened.
+#[derive(Clone, Debug)]
+struct Candidate {
+    exe: PathBuf,
+    area: i64,
+    /// One-second readings of its activity so far.
+    polls: u32,
+    /// Those readings added up: processor use (one core is 100) plus graphics-card use.
+    busy: f64,
+}
+
+impl Candidate {
+    fn mean(&self) -> f64 {
+        self.busy / f64::from(self.polls.max(1))
+    }
+}
+
+/// Readings before a program's activity can be compared with another's.
+const MEASURED: u32 = 5;
+/// Readings a lone window needs: its game may still be loading, or it may be an
+/// add-on that opened first.
+const LONE: u32 = 20;
+/// Readings after which the busiest program is taken even if nothing stands out.
+const GIVE_UP: u32 = 45;
+/// Activity below this is a program doing nothing.
+const IDLE: f64 = 5.0;
+/// How many times busier than every other program the game must be.
+const MARGIN: f64 = 2.0;
+
+/// The game among the programs that have a window now: the one we already expect,
+/// else the one that clearly works hardest (a game keeps the processor and the
+/// graphics card busy; an add-on, a launcher's window or a splash screen does not).
+/// `None` means keep watching.
+fn choose(candidates: &[Candidate], expected: &[PathBuf]) -> Option<usize> {
+    // An expected exe is taken once its window has stayed up for two polls.
+    if let Some(known) = candidates.iter().position(|candidate| {
+        candidate.polls >= 1 && expected.iter().any(|exe| same_path(exe, &candidate.exe))
+    }) {
+        return Some(known);
+    }
+    let best = (0..candidates.len()).max_by(|&a, &b| {
+        let (a, b) = (&candidates[a], &candidates[b]);
+        a.mean().total_cmp(&b.mean()).then(a.area.cmp(&b.area))
+    })?;
+    let lead = &candidates[best];
+    if lead.polls >= GIVE_UP {
+        return Some(best);
+    }
+    // A newcomer is not measured yet; deciding now would favour whoever opened first.
+    if candidates
+        .iter()
+        .any(|candidate| candidate.polls < MEASURED)
+    {
+        return None;
+    }
+    let rival = (0..candidates.len())
+        .filter(|&index| index != best)
+        .map(|index| candidates[index].mean())
+        .fold(0.0, f64::max);
+    let patience = if candidates.len() == 1 {
+        LONE
+    } else {
+        MEASURED
+    };
+    let clear = lead.mean() >= IDLE && lead.mean() >= MARGIN * rival;
+    (clear && lead.polls >= patience).then_some(best)
+}
+
+/// Rates the programs that open windows after a shortcut ran.
+struct Watcher {
+    launched: u64,
+    gpu: Option<GpuMeter>,
+    seen: Vec<Candidate>,
+    /// Processor time of each pid at the previous poll (100 ns units).
+    cpu: HashMap<u32, u64>,
+    at: Instant,
+}
+
+/// Processor time a process has used, kernel and user, in 100 ns units.
+fn cpu_ticks(pid: u32) -> Option<u64> {
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+    let read =
+        unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) };
+    let _ = unsafe { CloseHandle(process) };
+    read.ok()?;
+    let ticks =
+        |time: FILETIME| u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
+    Some(ticks(kernel) + ticks(user))
+}
+
+impl Watcher {
+    fn new(launched: u64) -> Self {
+        Self {
+            launched,
+            // ponytail: without graphics-card counters only processor use is compared.
+            gpu: GpuMeter::open(),
+            seen: Vec::new(),
+            cpu: HashMap::new(),
+            at: Instant::now(),
+        }
+    }
+
+    /// Reads every new window and its program's activity since the last poll; the
+    /// game once it stands out.
+    fn poll(&mut self, expected: &[PathBuf]) -> Option<PathBuf> {
+        let gpu = self
+            .gpu
+            .as_ref()
+            .map(|meter| gpu_load(&meter.read()))
+            .unwrap_or_default();
+        let seconds = self.at.elapsed().as_secs_f64().max(0.001);
+        self.at = Instant::now();
+        let mut cpu = HashMap::new();
+        let mut current = Vec::new();
+        for (exe, area) in new_windows(self.launched) {
+            // Helper processes count: a game spreads its work over several.
+            let (mut busy, mut measured) = (0.0, false);
+            for (pid, _) in copies(&exe) {
+                let Some(ticks) = cpu_ticks(pid) else {
+                    continue;
+                };
+                cpu.insert(pid, ticks);
+                if let Some(before) = self.cpu.get(&pid) {
+                    measured = true;
+                    busy += ticks.saturating_sub(*before) as f64 / 1e7 / seconds * 100.0
+                        + gpu.get(&pid).copied().unwrap_or(0.0);
+                }
             }
-            let exe = process_path(window.pid).filter(|exe| !is_launcher(exe))?;
-            Some((exe, window.area))
-        })
-        .collect::<Vec<_>>();
-    pick_game(&windows, expected)
+            let index = self
+                .seen
+                .iter()
+                .position(|candidate| same_path(&candidate.exe, &exe))
+                .unwrap_or_else(|| {
+                    self.seen.push(Candidate {
+                        exe,
+                        area,
+                        polls: 0,
+                        busy: 0.0,
+                    });
+                    self.seen.len() - 1
+                });
+            let candidate = &mut self.seen[index];
+            candidate.area = area;
+            if measured {
+                candidate.polls += 1;
+                candidate.busy += busy;
+            }
+            current.push(candidate.clone());
+        }
+        self.cpu = cpu;
+        choose(&current, expected).map(|index| current.swap_remove(index).exe)
+    }
 }
 
 fn run_shortcut(
@@ -763,21 +921,20 @@ fn run_shortcut(
     if let Err(error) = shell_open(lnk) {
         return failed(error);
     }
-    // ponytail: the first window of a program that is not a launcher and stays the
-    // pick for two polls is taken for the game; a long-lived splash screen of
-    // another exe would win, and "Forget" in the profile clears a wrong memory.
-    let mut previous = None;
+    // ponytail: the game is the new program that works hardest (processor plus
+    // graphics card) among those with a window, so an add-on that sits idle loses;
+    // a lone add-on that stays busy for `LONE` seconds before the game's window
+    // opens would win, and "Forget" in the profile clears a wrong memory.
+    let mut watcher = Watcher::new(launched);
     let deadline = Instant::now() + SHORTCUT_TIMEOUT;
     while Instant::now() < deadline {
         thread::sleep(POLL_INTERVAL);
         if PLACEMENT.load(Ordering::SeqCst) != placement_id {
             return None;
         }
-        let found = new_game(launched, &expected);
-        if found.is_some() && found == previous {
-            return found.map(ShortcutEvent::Game);
+        if let Some(game) = watcher.poll(&expected) {
+            return Some(ShortcutEvent::Game(game));
         }
-        previous = found;
     }
     failed(format!(
         "No game window appeared within {} minutes of running {}. If the game was already open, \
@@ -1320,18 +1477,40 @@ mod tests {
     }
 
     #[test]
-    fn a_shortcut_game_is_the_expected_exe_then_the_biggest_new_window() {
-        let window = |exe: &str, area| (PathBuf::from(exe), area);
-        let windows = [window(r"C:\g\small.exe", 10), window(r"C:\g\BIG.exe", 99)];
-        assert_eq!(
-            pick_game(&windows, &[PathBuf::from(r"c:\G\Small.exe")]),
-            Some(PathBuf::from(r"C:\g\small.exe"))
-        );
-        assert_eq!(
-            pick_game(&windows, &[]),
-            Some(PathBuf::from(r"C:\g\BIG.exe"))
-        );
-        assert_eq!(pick_game(&[], &[PathBuf::from("x.exe")]), None);
+    fn the_game_is_the_expected_exe_or_the_program_that_works_hardest() {
+        let program = |exe: &str, polls: u32, mean: f64| Candidate {
+            exe: PathBuf::from(exe),
+            area: 1,
+            polls,
+            busy: mean * f64::from(polls),
+        };
+        let addon = |polls, mean| program(r"C:\mx\addon.exe", polls, mean);
+        let game = |polls, mean| program(r"C:\mx\mxbikes.exe", polls, mean);
+        let pick = |candidates: &[Candidate], expected: &[&str]| {
+            let expected = expected.iter().map(PathBuf::from).collect::<Vec<_>>();
+            choose(candidates, &expected)
+        };
+
+        // The busy game beats an idle add-on that opened first (and is bigger).
+        let mut big_addon = addon(9, 1.0);
+        big_addon.area = 99;
+        assert_eq!(pick(&[big_addon, game(6, 40.0)], &[]), Some(1));
+        // A window with no measurements yet holds the decision back.
+        assert_eq!(pick(&[addon(9, 30.0), game(1, 90.0)], &[]), None);
+        // A close race waits, then the busiest is taken.
+        assert_eq!(pick(&[addon(9, 30.0), game(9, 40.0)], &[]), None);
+        assert_eq!(pick(&[addon(45, 30.0), game(45, 40.0)], &[]), Some(1));
+        // A lone window waits in case the game is still on its way.
+        assert_eq!(pick(&[addon(19, 30.0)], &[]), None);
+        assert_eq!(pick(&[addon(20, 30.0)], &[]), Some(0));
+        // An idle lone window is only taken at the end.
+        assert_eq!(pick(&[game(30, 1.0)], &[]), None);
+        assert_eq!(pick(&[game(45, 1.0)], &[]), Some(0));
+        // The remembered game wins at once, idle or not, whatever else is busy.
+        let remembered = [r"C:\MX\MXBikes.exe"];
+        assert_eq!(pick(&[addon(9, 90.0), game(1, 0.0)], &remembered), Some(1));
+        assert_eq!(pick(&[game(0, 0.0)], &remembered), None);
+        assert_eq!(pick(&[], &remembered), None);
     }
 
     #[test]
@@ -1354,49 +1533,69 @@ mod tests {
         assert!(matches!(missing, Some(ShortcutEvent::Failed(_))));
     }
 
-    /// End to end like MX Bikes.lnk: shortcut -> `cmd /c start /min` -> a program
-    /// (a copy of PowerShell standing in for the game) that opens a window later.
-    /// Run with `cargo test -- --ignored`.
+    /// End to end like MX Bikes.lnk: shortcut -> `cmd /c start /min` -> two programs
+    /// (copies of PowerShell standing in for an add-on and the game) that open a
+    /// window each. The add-on opens first, is bigger and sits idle; the game
+    /// works. Run with `cargo test -- --ignored`.
     #[test]
-    #[ignore = "opens a window"]
-    fn a_shortcut_leads_to_the_game_that_opens() {
+    #[ignore = "opens windows"]
+    fn a_shortcut_leads_to_the_busy_game_not_the_idle_addon() {
         let dir = temp_dir("lead");
-        let (lnk, exe, script) = (
+        let power = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+        let (lnk, addon, game) = (
             dir.join("Game.lnk"),
+            dir.join("bgtest-addon.exe"),
             dir.join("bgtest-game.exe"),
-            dir.join("window.ps1"),
         );
-        std::fs::copy(
-            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
-            &exe,
-        )
-        .unwrap();
-        std::fs::write(
-            &script,
-            "Add-Type -AssemblyName System.Windows.Forms; \
-             Start-Sleep 3; $f = New-Object Windows.Forms.Form; $f.Width = 800; \
-             $f.Height = 600; [Windows.Forms.Application]::Run($f)",
-        )
-        .unwrap();
+        let window = |name: &str, size: u32, work: &str| {
+            let script = dir.join(format!("{name}.ps1"));
+            std::fs::write(
+                &script,
+                format!(
+                    "Add-Type -AssemblyName System.Windows.Forms; Start-Sleep 2; \
+                     $f = New-Object Windows.Forms.Form; $f.Width = {size}; $f.Height = {size}; \
+                     {work}[Windows.Forms.Application]::Run($f)"
+                ),
+            )
+            .unwrap();
+            script
+        };
+        for exe in [&addon, &game] {
+            std::fs::copy(power, exe).unwrap();
+        }
+        let addon_script = window("addon", 900, "");
+        let game_script = window(
+            "game",
+            700,
+            "$f.Add_Shown({ while ($true) { [Windows.Forms.Application]::DoEvents(); \
+             $null = 1..2000 | % { $_ * $_ } } }); ",
+        );
+        let start = |exe: &Path, script: &Path| {
+            format!(
+                r#"start "" /min "{}" -NoProfile -WindowStyle Hidden -File "{}""#,
+                exe.display(),
+                script.display()
+            )
+        };
         make_shortcut(
             &lnk,
             Path::new(r"C:\Windows\System32\cmd.exe"),
             &format!(
-                r#"/c start "" /min "{}" -NoProfile -WindowStyle Hidden -File "{}""#,
-                exe.display(),
-                script.display()
+                "/c {} & {}",
+                start(&addon, &addon_script),
+                start(&game, &game_script)
             ),
         );
         let id = PLACEMENT.fetch_add(1, Ordering::SeqCst) + 1;
         let event = run_shortcut(&lnk, None, id);
-        let _ = Command::new("taskkill")
-            .args(["/F", "/IM", "bgtest-game.exe"])
-            .output();
+        for name in ["bgtest-addon.exe", "bgtest-game.exe"] {
+            let _ = Command::new("taskkill").args(["/F", "/IM", name]).output();
+        }
         thread::sleep(Duration::from_millis(500));
         let _ = std::fs::remove_dir_all(&dir);
 
         assert!(
-            matches!(&event, Some(ShortcutEvent::Game(found)) if same_path(found, &exe)),
+            matches!(&event, Some(ShortcutEvent::Game(found)) if same_path(found, &game)),
             "{event:?}"
         );
     }

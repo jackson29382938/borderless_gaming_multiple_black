@@ -147,46 +147,81 @@ fn gpu_pid(instance: &str) -> Option<u32> {
         .ok()
 }
 
-/// The programs whose graphics-card engines add up to more than `GPU_BUSY` percent.
-fn gpu_busy(samples: &[(String, f64)]) -> HashSet<u32> {
+/// Each program's graphics-card engines added up, as a percentage by pid.
+pub(crate) fn gpu_load(samples: &[(String, f64)]) -> HashMap<u32, f64> {
     let mut load: HashMap<u32, f64> = HashMap::new();
     for (instance, percent) in samples {
         if let Some(pid) = gpu_pid(instance) {
             *load.entry(pid).or_default() += percent;
         }
     }
-    load.into_iter()
+    load
+}
+
+/// The programs whose graphics-card engines add up to more than `GPU_BUSY` percent.
+fn gpu_busy(samples: &[(String, f64)]) -> HashSet<u32> {
+    gpu_load(samples)
+        .into_iter()
         .filter(|&(_, percent)| percent > GPU_BUSY)
         .map(|(pid, _)| pid)
         .collect()
 }
 
+/// The graphics-card counter, kept open so each `read` covers the time since the
+/// one before (the first `read` covers the time since `open`).
+pub(crate) struct GpuMeter {
+    query: PDH_HQUERY,
+    counter: PDH_HCOUNTER,
+}
+
+impl GpuMeter {
+    /// `None` when Windows has no such counter.
+    pub(crate) fn open() -> Option<Self> {
+        let (mut query, mut counter) = (PDH_HQUERY::default(), PDH_HCOUNTER::default());
+        if unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &mut query) } != 0 {
+            return None;
+        }
+        // A rate needs two readings: this first one only sets the baseline.
+        let ready = unsafe {
+            PdhAddEnglishCounterW(
+                query,
+                w!(r"\GPU Engine(*)\Utilization Percentage"),
+                0,
+                &mut counter,
+            )
+        } == 0
+            && unsafe { PdhCollectQueryData(query) } == 0;
+        if !ready {
+            unsafe { PdhCloseQuery(query) };
+            return None;
+        }
+        Some(Self { query, counter })
+    }
+
+    /// Every engine's busy percentage, by counter instance.
+    pub(crate) fn read(&self) -> Vec<(String, f64)> {
+        if unsafe { PdhCollectQueryData(self.query) } == 0 {
+            counter_values(self.counter)
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+impl Drop for GpuMeter {
+    fn drop(&mut self) {
+        unsafe { PdhCloseQuery(self.query) };
+    }
+}
+
 /// Every graphics-card engine's busy percentage right now, by counter instance.
 /// Empty when Windows has no such counter.
 fn gpu_samples() -> Vec<(String, f64)> {
-    let (mut query, mut counter) = (PDH_HQUERY::default(), PDH_HCOUNTER::default());
-    let mut samples = Vec::new();
-    if unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &mut query) } != 0 {
-        return samples;
-    }
-    // A rate needs two readings: the first only sets the baseline.
-    let ready = unsafe {
-        PdhAddEnglishCounterW(
-            query,
-            w!(r"\GPU Engine(*)\Utilization Percentage"),
-            0,
-            &mut counter,
-        )
-    } == 0
-        && unsafe { PdhCollectQueryData(query) } == 0;
-    if ready {
-        thread::sleep(GPU_SAMPLE);
-        if unsafe { PdhCollectQueryData(query) } == 0 {
-            samples = counter_values(counter);
-        }
-    }
-    unsafe { PdhCloseQuery(query) };
-    samples
+    let Some(meter) = GpuMeter::open() else {
+        return Vec::new();
+    };
+    thread::sleep(GPU_SAMPLE);
+    meter.read()
 }
 
 fn counter_values(counter: PDH_HCOUNTER) -> Vec<(String, f64)> {
@@ -770,6 +805,20 @@ fn parse(text: &str) -> Vec<(u32, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reads this machine's counter; a machine without one passes untested.
+    #[test]
+    fn the_graphics_card_meter_names_every_engine_by_pid() {
+        let Some(meter) = GpuMeter::open() else {
+            return;
+        };
+        thread::sleep(Duration::from_millis(1200));
+        let samples = meter.read();
+        assert!(
+            samples.iter().all(|(name, _)| gpu_pid(name).is_some()),
+            "{samples:?}"
+        );
+    }
 
     #[test]
     fn cleanup_requires_a_verified_game_until_the_user_confirms_otherwise() {
