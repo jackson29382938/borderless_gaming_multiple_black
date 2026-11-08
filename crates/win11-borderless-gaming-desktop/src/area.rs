@@ -258,6 +258,13 @@ pub(crate) fn release() {
     for entry in entries {
         entry.masks.stop();
     }
+    moved_taskbars().clear();
+    restore_recorded();
+}
+
+/// Puts back the taskbars and work areas written on disk. It takes no lock and
+/// joins no thread, so a panic hook can call it; the covers die with the process.
+pub(crate) fn restore_recorded() {
     restore_recorded_taskbars();
 
     let Some(path) = crate::gui::recovery_file(WORK_AREA_FILE) else {
@@ -542,7 +549,6 @@ fn restore_recorded_taskbars() {
             move_to(window, original);
         }
     }
-    moved_taskbars().clear();
     let _ = fs::remove_file(path);
 }
 

@@ -71,6 +71,22 @@ fn show_startup_error(error: &dyn std::fmt::Display) {
     };
 }
 
+/// A panic in the release build aborts without running `on_exit`. Undo what the
+/// recovery files record before the abort, as the next start would. Only the
+/// first instance installs it, so a second one can never undo the first's work.
+fn install_crash_recovery() {
+    if !cfg!(panic = "abort") {
+        return;
+    }
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        previous(info);
+        let _ = boost::resume_all();
+        let _ = perf::release();
+        area::restore_recorded();
+    }));
+}
+
 fn main() -> std::process::ExitCode {
     let _instance_guard = match acquire_instance() {
         Ok(Some(guard)) => guard,
@@ -81,6 +97,7 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
+    install_crash_recovery();
 
     if let Err(error) = gui::run() {
         eprintln!("Could not start the GUI: {error}");

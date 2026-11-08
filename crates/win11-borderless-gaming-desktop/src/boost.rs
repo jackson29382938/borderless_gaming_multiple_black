@@ -427,28 +427,36 @@ pub(crate) fn suspend_others(
     let apps = candidates(&session.resolve().protected, only, false);
     let protected = protected_for_action(session, keep, require_game)?;
     resume_all()?;
-    let mut frozen = Vec::new();
-    for app in eligible_targets(&apps, &protected, keep) {
-        if !app.windows.is_empty()
-            && !app
-                .windows
-                .iter()
-                .any(|&(hwnd, owner)| app.owns_window(hwnd, owner))
-        {
-            continue;
-        }
-        if suspend(app.process) {
-            frozen.push((app.process.pid, app.process.created));
-            if let Err(error) = record(&frozen) {
-                let remaining = resume(&frozen);
-                if !remaining.is_empty() {
-                    record(&remaining)?;
-                }
-                return Err(error);
-            }
-        }
+    let targets: Vec<&Target> = eligible_targets(&apps, &protected, keep)
+        .filter(|app| {
+            (app.windows.is_empty()
+                || app
+                    .windows
+                    .iter()
+                    .any(|&(hwnd, owner)| app.owns_window(hwnd, owner)))
+                && verified(app.process).is_some()
+        })
+        .collect();
+    freeze(&targets, record, suspend)
+}
+
+/// Writes the whole list to the recovery file, then freezes it, so being killed at any
+/// point leaves a record `resume_all` can act on. One that then fails to freeze stays
+/// listed: resuming a process that is not frozen does nothing.
+fn freeze(
+    targets: &[&Target],
+    record: impl Fn(&[(u32, u64)]) -> Result<(), String>,
+    suspend: impl Fn(ProcessIdentity) -> bool,
+) -> Result<usize, String> {
+    if targets.is_empty() {
+        return Ok(0);
     }
-    Ok(frozen.len())
+    let listed: Vec<_> = targets
+        .iter()
+        .map(|app| (app.process.pid, app.process.created))
+        .collect();
+    record(&listed)?;
+    Ok(targets.iter().filter(|app| suspend(app.process)).count())
 }
 
 pub(crate) fn closable_apps(session: &Session, only: Option<Bounds>) -> Vec<game::RunningApp> {
@@ -746,11 +754,13 @@ fn same_interactive_user(process: HANDLE) -> bool {
 }
 
 fn suspend(identity: ProcessIdentity) -> bool {
-    let Some(process) = open(identity.pid) else {
-        return false;
-    };
-    ProcessIdentity::from_handle(identity.pid, *process) == Some(identity)
-        && unsafe { NtSuspendProcess(*process) } >= 0
+    verified(identity).is_some_and(|process| unsafe { NtSuspendProcess(*process) } >= 0)
+}
+
+/// The process behind `identity`, opened for suspend and resume, if it is still the same one.
+fn verified(identity: ProcessIdentity) -> Option<Owned<HANDLE>> {
+    let process = open(identity.pid)?;
+    (ProcessIdentity::from_handle(identity.pid, *process) == Some(identity)).then_some(process)
 }
 
 fn resume(frozen: &[(u32, u64)]) -> Vec<(u32, u64)> {
@@ -853,6 +863,57 @@ mod tests {
                 .collect::<Vec<_>>(),
             [30]
         );
+    }
+
+    fn plain(pid: u32) -> Target {
+        Target {
+            process: ProcessIdentity { pid, created: 1 },
+            kind: Kind::Plain,
+            exe: PathBuf::new(),
+            title: String::new(),
+            windows: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn freezing_writes_the_whole_list_before_the_first_suspend() {
+        let apps = [plain(1), plain(2), plain(3)];
+        let targets: Vec<&Target> = apps.iter().collect();
+        let log = std::cell::RefCell::new(Vec::new());
+        let frozen = freeze(
+            &targets,
+            |list| {
+                log.borrow_mut().push(format!("record {}", list.len()));
+                Ok(())
+            },
+            |identity| {
+                log.borrow_mut().push(format!("suspend {}", identity.pid));
+                identity.pid != 2
+            },
+        );
+        // Process 2 fails to freeze: it stays listed, and the count is what really froze.
+        assert_eq!(frozen, Ok(2));
+        assert_eq!(
+            *log.borrow(),
+            ["record 3", "suspend 1", "suspend 2", "suspend 3"]
+        );
+    }
+
+    #[test]
+    fn nothing_freezes_when_the_list_cannot_be_written() {
+        let apps = [plain(1), plain(2)];
+        let targets: Vec<&Target> = apps.iter().collect();
+        let suspended = std::cell::Cell::new(0);
+        let frozen = freeze(
+            &targets,
+            |_| Err("disk full".to_owned()),
+            |_| {
+                suspended.set(suspended.get() + 1);
+                true
+            },
+        );
+        assert_eq!(frozen, Err("disk full".to_owned()));
+        assert_eq!(suspended.get(), 0);
     }
 
     #[test]

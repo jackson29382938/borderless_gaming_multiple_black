@@ -160,8 +160,9 @@ an external monitor can be handled by choosing a shorter height at the top. The
 game window is placed inside the area, maximized windows are held inside it, the
 taskbar and the desktop work area move up with it (a taskbar on the bottom edge
 sits at the bottom of the area, and one on the top or a side follows that edge),
-and everything is put back in Desktop Mode, at exit, and at the next start after
-a crash. A taskbar you have set to float is left where it is.
+and everything is put back in Desktop Mode, at exit, when the app stops on an
+internal error, and at the next start after a crash. A taskbar you have set to
+float is left where it is.
 
 ### Screen resolution
 
@@ -220,7 +221,8 @@ running game or confirm that no game is running.
   while the app is closed. Windows essentials are protected automatically.
 - **Freeze other apps** pauses eligible user apps and recognized background
   helpers. **Resume frozen apps** thaws them. Desktop Mode and startup recovery
-  also resume apps recorded by Borderless Gaming.
+  also resume apps recorded by Borderless Gaming. The list is saved before the
+  first app is paused, so even a crash in the middle of freezing is recovered.
 - **Quit other apps** sends the same close request as a window's close button.
   Apps can ask you to save, decline to close, or keep running in the tray. The
   result lists apps still open and recognized apps with no closeable window.
