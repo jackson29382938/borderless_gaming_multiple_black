@@ -16,7 +16,7 @@ use std::{
 
 use windows::{
     Win32::{
-        Foundation::{HANDLE, HWND, LPARAM, WPARAM},
+        Foundation::{HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM},
         Security::{
             EqualSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenSessionId, TokenUser,
         },
@@ -30,7 +30,8 @@ use windows::{
             Threading::{
                 GetCurrentProcess, GetCurrentProcessId, IsProcessCritical, OpenProcess,
                 OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
-                PROCESS_SUSPEND_RESUME, SetProcessWorkingSetSize,
+                PROCESS_SUSPEND_RESUME, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+                SetProcessWorkingSetSize, TerminateProcess, WaitForSingleObject,
             },
         },
         UI::WindowsAndMessaging::{
@@ -48,9 +49,11 @@ use crate::{
 
 const SUSPENDED_FILE: &str = "suspended.txt";
 
-/// How long Quit waits before reporting apps that stayed open.
+/// How long Quit waits for a polite close before it ends what is left by force,
+/// and how long it then waits (in milliseconds) for Windows to finish each one.
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
 const CLOSE_POLL: Duration = Duration::from_millis(300);
+const FORCE_WAIT_MS: u32 = 2000;
 
 /// GPU use is a picker hint. It never authorizes cleanup or identifies a game.
 const GPU_BUSY: f64 = 20.0;
@@ -477,9 +480,13 @@ pub(crate) fn closable_apps(session: &Session, only: Option<Bounds>) -> Vec<game
 }
 
 pub(crate) struct QuitReport {
+    /// Apps that closed when asked.
     pub(crate) closed: usize,
+    /// Apps that ignored the request, or have no window to ask, and were ended.
+    pub(crate) forced: usize,
+    /// Apps that are still running: File Explorer windows, and anything Windows
+    /// would not let this app end (elevated or protected programs).
     pub(crate) left: Vec<String>,
-    pub(crate) without_window: Vec<String>,
 }
 
 impl Target {
@@ -522,7 +529,11 @@ impl Target {
     }
 }
 
-/// Send one normal close request to each verified window. Save prompts stay interactive.
+/// Sends one normal close request to each verified window, waits `CLOSE_WAIT` for
+/// the apps to go, then ends by force whatever ignored it (an unanswered save
+/// prompt, an app that hides in the tray) and the recognized apps with no window.
+/// Unsaved work in a forced app is lost. File Explorer is the shell, so its
+/// windows are asked once and never forced.
 pub(crate) fn close_others(
     session: &Session,
     only: Option<Bounds>,
@@ -532,34 +543,70 @@ pub(crate) fn close_others(
     let apps = candidates(&session.resolve().protected, only, true);
     let spared = protected_for_action(session, keep, require_game)?;
     let mut requested = Vec::new();
-    let mut without_window = Vec::new();
+    let mut windowless = Vec::new();
     for app in eligible_targets(&apps, &spared, keep) {
         if !app.still_open() {
             continue;
         }
         if app.windows.is_empty() {
-            without_window.push(app.title.clone());
-            continue;
+            windowless.push(app);
+        } else {
+            app.request_close(only);
+            requested.push(app);
         }
-        app.request_close(only);
-        requested.push(app);
     }
     let started = Instant::now();
-    loop {
-        let left: Vec<_> = requested
-            .iter()
-            .filter(|app| app.still_open())
-            .map(|app| app.title.clone())
-            .collect();
-        if left.is_empty() || started.elapsed() >= CLOSE_WAIT {
-            return Ok(QuitReport {
-                closed: requested.len() - left.len(),
-                left,
-                without_window,
-            });
-        }
+    while started.elapsed() < CLOSE_WAIT && requested.iter().any(|app| app.still_open()) {
         thread::sleep(CLOSE_POLL);
     }
+    let ignored: Vec<&Target> = requested
+        .iter()
+        .copied()
+        .filter(|app| app.still_open())
+        .collect();
+    let closed = requested.len() - ignored.len();
+    let stuck: Vec<&Target> = ignored.into_iter().chain(windowless).collect();
+    let (forced, left) = force_close(&stuck, terminate);
+    Ok(QuitReport {
+        closed,
+        forced,
+        left,
+    })
+}
+
+/// Ends each app that may be ended, and returns how many went and the titles of
+/// those still running. `end` says whether one process is gone.
+fn force_close(
+    stuck: &[&Target],
+    end: impl Fn(ProcessIdentity) -> bool,
+) -> (usize, Vec<String>) {
+    let (mut forced, mut left) = (0, Vec::new());
+    for app in stuck {
+        if app.kind != Kind::Folder && end(app.process) {
+            forced += 1;
+        } else {
+            left.push(app.title.clone());
+        }
+    }
+    (forced, left)
+}
+
+/// Ends a process by force and waits for Windows to finish it. Refuses a pid that
+/// now belongs to another process, so a recycled id is never hit.
+fn terminate(identity: ProcessIdentity) -> bool {
+    let Ok(process) = (unsafe {
+        OpenProcess(
+            PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            identity.pid,
+        )
+    }) else {
+        return false;
+    };
+    let process = unsafe { Owned::new(process) };
+    ProcessIdentity::from_handle(identity.pid, *process) == Some(identity)
+        && unsafe { TerminateProcess(*process, 1) }.is_ok()
+        && unsafe { WaitForSingleObject(*process, FORCE_WAIT_MS) } == WAIT_OBJECT_0
 }
 
 pub(crate) fn resume_all() -> Result<(), String> {
@@ -951,6 +998,45 @@ mod tests {
         }
         let _ = child.wait();
         assert!(stayed_frozen && remaining.is_empty() && exited);
+    }
+
+    #[test]
+    fn force_close_ends_apps_but_never_file_explorer_and_lists_what_survives() {
+        let mut folder = plain(2);
+        folder.kind = Kind::Folder;
+        let (a, b) = (plain(1), plain(3));
+        let (forced, left) = force_close(&[&a, &folder, &b], |identity| identity.pid == 1);
+        assert_eq!(forced, 1);
+        assert_eq!(left.len(), 2);
+    }
+
+    #[test]
+    fn terminate_ends_a_disposable_process_and_refuses_a_recycled_pid() {
+        use std::{
+            os::windows::process::CommandExt,
+            process::{Command, Stdio},
+        };
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        let mut child = Command::new("ping.exe")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .spawn()
+            .unwrap();
+        let identity = ProcessIdentity::read(child.id()).unwrap();
+        let recycled = ProcessIdentity {
+            created: identity.created.saturating_sub(1),
+            ..identity
+        };
+        let refused = !terminate(recycled) && child.try_wait().unwrap().is_none();
+        let ended = terminate(identity);
+        let exited = child.try_wait().unwrap().is_some();
+        if !exited {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+        assert!(refused && ended && exited);
     }
 
     #[test]

@@ -2753,7 +2753,7 @@ impl GuiApp {
                     if frozen { resume = true; } else { action = Some(CleanupAction::Freeze); }
                 }
                 if animated_text_button(ui, "Quit other apps", size, AnimatedButtonTone::Secondary, false)
-                    .on_hover_text("Ask eligible apps to close normally. Save prompts remain available and virtual desktops are preserved.")
+                    .on_hover_text("Ask eligible apps to close, then force-close any still running after 5 seconds, including tray apps. Unsaved work in forced apps is lost. Virtual desktops are preserved.")
                     .clicked()
                 {
                     action = Some(CleanupAction::Quit);
@@ -2896,7 +2896,8 @@ impl GuiApp {
                 }
                 self.frozen_apps = 0;
                 self.quit_running = true;
-                self.apps_note = "Asking other apps to close...".to_owned();
+                self.apps_note =
+                    "Asking other apps to close, then forcing the rest...".to_owned();
                 let keep = keep.clone();
                 let (sender, context) = (self.quit_sender.clone(), context.clone());
                 thread::spawn(move || {
@@ -3817,21 +3818,16 @@ fn app_count(count: usize) -> String {
 }
 
 fn quit_note(report: &boost::QuitReport) -> String {
-    if report.closed == 0 && report.left.is_empty() && report.without_window.is_empty() {
+    if report.closed == 0 && report.forced == 0 && report.left.is_empty() {
         return "No other apps to close.".to_owned();
     }
-    let mut note = format!("Closed {}.", app_count(report.closed));
-    if !report.left.is_empty() {
-        note.push_str(&format!(
-            " Still open or waiting for input: {}.",
-            report.left.join(", ")
-        ));
+    let mut note = format!("Closed {}", app_count(report.closed + report.forced));
+    if report.forced > 0 {
+        note.push_str(&format!(", {} by force", report.forced));
     }
-    if !report.without_window.is_empty() {
-        note.push_str(&format!(
-            " No closeable window: {}.",
-            report.without_window.join(", ")
-        ));
+    note.push('.');
+    if !report.left.is_empty() {
+        note.push_str(&format!(" Could not close: {}.", report.left.join(", ")));
     }
     note
 }
@@ -5313,16 +5309,22 @@ mod tests {
     }
 
     #[test]
-    fn quit_note_lists_save_prompts_and_windowless_apps_separately() {
+    fn quit_note_counts_forced_apps_and_lists_the_ones_that_survived() {
         let report = boost::QuitReport {
             closed: 2,
-            left: vec!["Notepad".to_owned()],
-            without_window: vec!["Sync".to_owned()],
+            forced: 1,
+            left: vec!["Explorer".to_owned()],
         };
         assert_eq!(
             quit_note(&report),
-            "Closed 2 apps. Still open or waiting for input: Notepad. No closeable window: Sync."
+            "Closed 3 apps, 1 by force. Could not close: Explorer."
         );
+        let none = boost::QuitReport {
+            closed: 0,
+            forced: 0,
+            left: Vec::new(),
+        };
+        assert_eq!(quit_note(&none), "No other apps to close.");
     }
 
     #[test]

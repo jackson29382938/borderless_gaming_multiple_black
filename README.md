@@ -224,9 +224,12 @@ running game or confirm that no game is running.
   also resume apps recorded by Borderless Gaming. The list is saved before the
   first app is paused, so even a crash in the middle of freezing is recovered.
 - **Quit other apps** sends the same close request as a window's close button.
-  Apps can ask you to save, decline to close, or keep running in the tray. The
-  result lists apps still open and recognized apps with no closeable window.
-  Virtual desktops stay in place.
+  After 5 seconds it ends whatever is still running by force: apps showing a save
+  prompt, apps that keep running in the tray, and recognized apps with no window.
+  Unsaved work in those is lost, so put anything you need in **Keep open**. File
+  Explorer windows are asked once and never forced. The result says how many
+  closed by force and lists anything Windows would not let it end (such as
+  elevated programs). Virtual desktops stay in place.
 - **Only affect the chosen monitor** limits Freeze and Quit to that display.
   An app with windows on another display stays open, as do windowless helpers
   whose display cannot be determined.
