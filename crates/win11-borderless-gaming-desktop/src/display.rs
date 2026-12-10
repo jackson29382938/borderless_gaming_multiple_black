@@ -385,11 +385,7 @@ pub(crate) fn gaming_refresh(
     if rates.is_empty() {
         return Ok(None);
     }
-    let mut choices = rates
-        .contains(&current)
-        .then_some(current)
-        .into_iter()
-        .chain(rates.into_iter().filter(|&rate| rate != current));
+    let mut choices = bgd_logic::launch::refresh_order(&rates, current).into_iter();
     let first = choices
         .next()
         .expect("at least one advertised refresh rate");

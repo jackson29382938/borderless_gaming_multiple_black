@@ -5,6 +5,7 @@
 
 pub mod boost;
 pub mod hotkey;
+pub mod launch;
 pub mod model;
 pub mod records;
 pub mod settings;

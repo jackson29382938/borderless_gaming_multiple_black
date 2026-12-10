@@ -708,7 +708,7 @@ pub fn start(exe: &Path, target: Option<WindowTarget>) -> Result<Started, String
         command.current_dir(dir);
     }
     if let Some(target) = target.filter(|target| target.keep_in_area)
-        && (handoff.is_some() || is_unreal_shipping_exe(exe))
+        && (handoff.is_some() || bgd_logic::launch::is_unreal_shipping_exe(exe))
     {
         command.args(windowed_launch_args(target.bounds));
     }
@@ -1057,30 +1057,7 @@ pub fn launch_shortcut(
 
 /// Resolves the shipping executable next to a standard Unreal root launcher.
 fn unreal_launcher_target(exe: &Path) -> Option<PathBuf> {
-    let stem = exe.file_stem()?.to_str()?;
-    let dir = exe.parent()?;
-    let shipping = dir
-        .join(stem)
-        .join("Binaries")
-        .join("Win64")
-        .join(format!("{stem}-Win64-Shipping.exe"));
-    shipping.is_file().then_some(shipping)
-}
-
-fn is_unreal_shipping_exe(exe: &Path) -> bool {
-    exe.file_stem().is_some_and(|stem| {
-        stem.to_string_lossy()
-            .to_ascii_lowercase()
-            .ends_with("-win64-shipping")
-    }) && exe
-        .parent()
-        .and_then(Path::file_name)
-        .is_some_and(|name| name.eq_ignore_ascii_case("Win64"))
-        && exe
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::file_name)
-            .is_some_and(|name| name.eq_ignore_ascii_case("Binaries"))
+    bgd_logic::launch::unreal_shipping_candidate(exe).filter(|shipping| shipping.is_file())
 }
 
 fn windowed_launch_args(bounds: Bounds) -> [String; 4] {

@@ -155,34 +155,12 @@ fn startup_command(executable: &Path, minimized: bool) -> Vec<u16> {
 }
 
 fn startup_command_targets_executable(command: &[u16], executable: &Path) -> bool {
-    let Some(registered_executable) = startup_command_executable(command) else {
+    let Some(registered_executable) = bgd_logic::launch::command_executable(command) else {
         return false;
     };
     let executable = executable.as_os_str().encode_wide().collect::<Vec<_>>();
 
     unsafe { CompareStringOrdinal(registered_executable, &executable, true) == CSTR_EQUAL }
-}
-
-fn startup_command_executable(command: &[u16]) -> Option<&[u16]> {
-    let command = command.split(|unit| *unit == 0).next().unwrap_or_default();
-    let executable = if command.first() == Some(&('"' as u16)) {
-        let closing_quote = command[1..].iter().position(|unit| *unit == '"' as u16)? + 1;
-        if command
-            .get(closing_quote + 1)
-            .is_some_and(|unit| *unit != b' ' as u16 && *unit != b'\t' as u16)
-        {
-            return None;
-        }
-        &command[1..closing_quote]
-    } else {
-        let end = command
-            .iter()
-            .position(|unit| *unit == b' ' as u16 || *unit == b'\t' as u16)
-            .unwrap_or(command.len());
-        &command[..end]
-    };
-
-    (!executable.is_empty()).then_some(executable)
 }
 
 fn transparency_alpha(transparency_percent: u8) -> u8 {
