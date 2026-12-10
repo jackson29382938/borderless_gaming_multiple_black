@@ -998,7 +998,10 @@ impl GuiApp {
             errors.push(message);
         }
         // Everything shown at start-up also goes to app.log for bug reports.
-        for error in &errors {
+        for error in errors
+            .iter()
+            .chain(pending_resolution.as_ref().map(|(_, error)| error))
+        {
             crate::journal::error(error);
         }
 
@@ -1331,10 +1334,10 @@ impl GuiApp {
             );
             if let Some(pending) = self.settings.pending_resolution {
                 let target = pending.target;
-                self.pending_resolution = Some((
+                self.hold_pending_resolution(
                     pending,
                     format!("The saved resolution change to {target} still needs to be retried."),
-                ));
+                );
             }
         } else {
             if was_enabled {
@@ -1421,8 +1424,21 @@ impl GuiApp {
         };
         match self.apply_profile_resolution(pending) {
             Ok(()) => self.settings.pending_resolution = None,
-            Err(error) => self.pending_resolution = Some((pending, error)),
+            Err(error) => self.hold_pending_resolution(pending, error),
         }
+    }
+
+    /// Shows a resolution change that still needs a retry, and logs its reason
+    /// once: a retry failing the same way again is not logged again.
+    fn hold_pending_resolution(&mut self, pending: PendingResolution, error: String) {
+        let current = self
+            .pending_resolution
+            .as_ref()
+            .map(|(_, shown)| shown.as_str());
+        if bgd_logic::is_new_message(current, &error) {
+            crate::journal::error(&error);
+        }
+        self.pending_resolution = Some((pending, error));
     }
 
     fn begin_fixed_size_settle(&mut self, context: &egui::Context) {
@@ -3419,17 +3435,17 @@ impl GuiApp {
                         self.pending_resolution = None;
                         if let Err(error) = self.persist_mode_state(frame) {
                             self.settings.pending_resolution = Some(pending);
-                            self.pending_resolution = Some((
+                            self.hold_pending_resolution(
                                 pending,
                                 format!(
                                     "The resolution was applied, but its completion could not be saved: {error}"
                                 ),
-                            ));
+                            );
                         }
                     }
                     Err(error) => {
                         self.settings.pending_resolution = Some(pending);
-                        self.pending_resolution = Some((pending, error));
+                        self.hold_pending_resolution(pending, error);
                     }
                 }
                 self.begin_fixed_size_settle(ui.ctx());
@@ -3901,8 +3917,8 @@ enum CleanupOutcome {
 fn push_unique_error(errors: &mut Vec<String>, error: String) {
     if !errors.contains(&error) {
         crate::journal::error(&error);
-        errors.push(error);
     }
+    bgd_logic::push_unique(errors, error);
 }
 
 fn remove_errors_containing(errors: &mut Vec<String>, fragment: &str) {

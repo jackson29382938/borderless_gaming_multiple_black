@@ -379,6 +379,23 @@ pub fn is_inside_dir(path: &str, dir: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('\\'))
 }
 
+/// Adds a message to the on-screen error list unless it is already shown, so a
+/// failure that repeats on every attempt is listed (and logged) once. Returns
+/// whether it was added.
+pub fn push_unique(errors: &mut Vec<String>, error: String) -> bool {
+    let new = !errors.contains(&error);
+    if new {
+        errors.push(error);
+    }
+    new
+}
+
+/// Whether a held message is news: the first one, or different from the one
+/// already shown. Used to log a retried resolution change once per failure.
+pub fn is_new_message(current: Option<&str>, next: &str) -> bool {
+    current != Some(next)
+}
+
 /// `mode-state.ron` becomes `mode-state.ron.bad` so a broken file is kept
 /// for the bug report and the next start can write a fresh one.
 pub fn quarantine_path(path: &Path) -> PathBuf {
@@ -685,6 +702,22 @@ mod tests {
     fn midpoints_do_not_wrap_when_the_edges_are_far_apart() {
         assert_eq!(midpoint(i32::MAX - 10, i32::MAX - 4), i32::MAX - 7);
         assert_eq!(midpoint(-30, 10), -10);
+    }
+
+    #[test]
+    fn repeated_errors_are_listed_once_in_order() {
+        let mut errors = Vec::new();
+        assert!(push_unique(&mut errors, "a".to_owned()));
+        assert!(push_unique(&mut errors, "b".to_owned()));
+        assert!(!push_unique(&mut errors, "a".to_owned()));
+        assert_eq!(errors, ["a", "b"]);
+    }
+
+    #[test]
+    fn a_held_message_is_news_only_when_it_changes() {
+        assert!(is_new_message(None, "x"));
+        assert!(!is_new_message(Some("x"), "x"));
+        assert!(is_new_message(Some("x"), "y"));
     }
 
     #[test]
