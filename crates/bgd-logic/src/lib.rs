@@ -4,6 +4,7 @@
 //! calls. `CreatedAt` is the process table those calls stand in for.
 
 pub mod boost;
+pub mod desktop;
 pub mod hotkey;
 pub mod launch;
 pub mod model;

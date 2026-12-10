@@ -63,6 +63,8 @@ use windows::{
     core::{BOOL, Interface, PCWSTR, PWSTR},
 };
 
+use bgd_logic::desktop;
+
 use crate::{
     boost::{GpuMeter, gpu_load},
     display::Bounds,
@@ -250,32 +252,13 @@ impl Session {
 
     /// The game window among `family`, preferring the exe that actually runs.
     fn owner_of(&self, family: &HashMap<u32, ProcessIdentity>) -> Option<ProcessIdentity> {
-        top_level_windows()
-            .into_iter()
-            .filter(|window| {
-                family.contains_key(&window.pid)
-                    && is_app_window(window.hwnd)
-                    && !window_title(window.hwnd).is_empty()
-                    && window.area > 0
-            })
-            .filter(|window| {
-                self.handoff.is_none()
-                    || !self.exe.as_deref().is_some_and(|exe| {
-                        process_path(window.pid).is_some_and(|path| same_path(&path, exe))
-                    })
-            })
-            .max_by_key(|window| {
-                let path = process_path(window.pid);
-                let exact = |exe: Option<&Path>| {
-                    exe.is_some_and(|exe| path.as_deref().is_some_and(|path| same_path(path, exe)))
-                };
-                (
-                    exact(self.manual_exe.as_deref()),
-                    exact(self.handoff.as_deref()),
-                    window.area,
-                )
-            })
-            .and_then(|window| family.get(&window.pid).copied())
+        let launch = desktop::Launch {
+            exe: self.exe.as_deref(),
+            handoff: self.handoff.as_deref(),
+            manual: self.manual_exe.as_deref(),
+        };
+        desktop::game_window_owner(&Win32::new(), |pid| family.contains_key(&pid), launch)
+            .and_then(|pid| family.get(&pid).copied())
             .filter(|identity| ProcessIdentity::read(identity.pid) == Some(*identity))
     }
 }
@@ -342,6 +325,102 @@ const GUARD_INTERVAL: Duration = Duration::from_millis(500);
 const STARTUP_GUARD_TIME: Duration = Duration::from_secs(60);
 /// Stop retrying if this many consecutive attempts fail to hold the placement.
 const GUARD_FIXES: u32 = 8;
+
+const TIMING: desktop::Timing = desktop::Timing {
+    poll_interval: POLL_INTERVAL,
+    poll_attempts: POLL_ATTEMPTS,
+    guard_interval: GUARD_INTERVAL,
+    startup_guard: STARTUP_GUARD_TIME,
+    guard_fixes: GUARD_FIXES,
+};
+
+/// The live Win32 desktop behind `bgd_logic::desktop`, whose hand-off and placement
+/// rules are tested there against a fake.
+struct Win32 {
+    started: Instant,
+}
+
+impl Win32 {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+        }
+    }
+}
+
+impl desktop::Desktop for Win32 {
+    type Window = HWND;
+    type Error = windows::core::Error;
+
+    fn top_level_windows(&self) -> Vec<desktop::TopWindow<HWND>> {
+        top_level_windows()
+            .into_iter()
+            .map(|window| desktop::TopWindow {
+                hwnd: window.hwnd,
+                pid: window.pid,
+                area: window.area,
+            })
+            .collect()
+    }
+
+    fn is_app_window(&self, window: HWND) -> bool {
+        is_app_window(window)
+    }
+
+    fn has_title(&self, window: HWND) -> bool {
+        !window_title(window).is_empty()
+    }
+
+    fn window_pid(&self, window: HWND) -> u32 {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+        pid
+    }
+
+    fn process_path(&self, pid: u32) -> Option<PathBuf> {
+        process_path(pid)
+    }
+
+    fn is_minimized(&self, window: HWND) -> bool {
+        unsafe { IsIconic(window) }.as_bool()
+    }
+
+    fn window_rect(&self, window: HWND) -> Option<bgd_logic::Rect> {
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(window, &mut rect) }.ok()?;
+        Some(bgd_logic::Rect {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        })
+    }
+
+    fn is_chromeless(&self, window: HWND) -> bool {
+        chromeless(unsafe { GetWindowLongPtrW(window, GWL_STYLE) } as u32)
+    }
+
+    fn make_borderless(&self, window: HWND, bounds: Bounds) -> windows::core::Result<()> {
+        make_borderless(window, bounds)
+    }
+
+    fn bring_to_front(&self, window: HWND) {
+        bring_to_front(window);
+    }
+
+    fn sleep(&self, duration: Duration) {
+        thread::sleep(duration);
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+}
+
+/// No title bar and no sizing frame.
+fn chromeless(style: u32) -> bool {
+    style & (WS_CAPTION | WS_THICKFRAME).0 == 0
+}
 
 /// Counts placements, so the thread guarding an earlier one stops as soon as the
 /// window is given back or another game is started.
@@ -662,7 +741,9 @@ pub fn start(exe: &Path, target: Option<WindowTarget>) -> Result<Started, String
         let (undo, warning) = match target {
             Some(target) => {
                 let undo = Undo::capture(window.hwnd);
-                let warning = place(&window, target, placement_id).err().map(warn);
+                let warning = place(window.hwnd, window.pid, target, placement_id)
+                    .err()
+                    .map(warn);
                 (Some(undo), warning)
             }
             None => {
@@ -1267,24 +1348,12 @@ pub(crate) fn process_path_from_handle(process: HANDLE) -> Option<PathBuf> {
 }
 
 pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
-    let normalize = |path: &Path| path.to_string_lossy().replace('/', "\\").to_lowercase();
-    normalize(a) == normalize(b)
+    desktop::same_path(a, b)
 }
 
-/// The main window of any running copy of `exe`: an unowned one beats a splash
-/// screen or dialog, then the biggest wins.
-fn running_instance(exe: &Path) -> Option<Window> {
-    let mut paths: HashMap<u32, Option<PathBuf>> = HashMap::new();
-    top_level_windows()
-        .into_iter()
-        .filter(|window| {
-            paths
-                .entry(window.pid)
-                .or_insert_with(|| process_path(window.pid))
-                .as_deref()
-                .is_some_and(|path| same_path(path, exe))
-        })
-        .max_by_key(|window| (is_app_window(window.hwnd), window.area))
+/// The main window of any running copy of `exe`.
+fn running_instance(exe: &Path) -> Option<desktop::TopWindow<HWND>> {
+    desktop::running_instance(&Win32::new(), exe)
 }
 
 /// Every running process as (pid, parent pid, lowercase file name).
@@ -1352,52 +1421,36 @@ fn place_window(
     target: WindowTarget,
     placement_id: u32,
 ) {
-    let mut previous = None;
-    for _ in 0..POLL_ATTEMPTS {
-        thread::sleep(POLL_INTERVAL);
-        if PLACEMENT.load(Ordering::SeqCst) != placement_id {
-            return;
-        }
-        let found = shipping
-            .and_then(running_instance)
-            .or_else(|| find_window(pid, job))
-            .or_else(|| running_instance(exe));
-        // Wait for the same window on two consecutive polls before placing it.
-        let identity = found.as_ref().map(|window| (window.hwnd, window.pid));
-        if let Some(window) = found
-            && identity == previous
-        {
-            let _ = place(&window, target, placement_id);
-            return;
-        }
-        previous = identity;
+    let in_job = |pid: u32| job.is_some_and(|job| job.contains(pid));
+    let in_job: Option<&dyn Fn(u32) -> bool> = job.is_some().then_some(&in_job);
+    let cancelled = || PLACEMENT.load(Ordering::SeqCst) != placement_id;
+    let found = desktop::settle_window(
+        &Win32::new(),
+        pid,
+        exe,
+        shipping,
+        in_job,
+        &cancelled,
+        TIMING,
+    );
+    if let Some(window) = found {
+        let _ = place(window.hwnd, window.pid, target, placement_id);
     }
-}
-
-fn find_window(pid: u32, job: Option<&Job>) -> Option<Window> {
-    let mut members = HashMap::new();
-    top_level_windows()
-        .into_iter()
-        .filter(|window| {
-            window.pid == pid
-                || job.is_some_and(|job| {
-                    *members
-                        .entry(window.pid)
-                        .or_insert_with(|| job.contains(window.pid))
-                })
-        })
-        .max_by_key(|window| (is_app_window(window.hwnd), window.area))
 }
 
 /// Makes a window borderless, raises it and keeps it in the target area.
-fn place(window: &Window, target: WindowTarget, placement_id: u32) -> windows::core::Result<()> {
+fn place(
+    hwnd: HWND,
+    pid: u32,
+    target: WindowTarget,
+    placement_id: u32,
+) -> windows::core::Result<()> {
     if PLACEMENT.load(Ordering::SeqCst) != placement_id {
         return Ok(());
     }
-    let placed = make_borderless(window.hwnd, target.bounds);
-    bring_to_front(window.hwnd);
+    let placed = desktop::place(&Win32::new(), hwnd, target.bounds);
     if placed.is_ok() {
-        guard(window, target, placement_id);
+        guard(hwnd, pid, target, placement_id);
     }
     placed
 }
@@ -1412,52 +1465,22 @@ fn warn(error: windows::core::Error) -> String {
     }
 }
 
-/// True when a window has no title bar or sizing frame and sits on `bounds`.
-fn is_placed(style: u32, rect: RECT, bounds: Bounds) -> bool {
-    let near = |a: i32, b: i32| (a - b).abs() <= 2;
-    style & (WS_CAPTION | WS_THICKFRAME).0 == 0
-        && near(rect.left, bounds.x)
-        && near(rect.top, bounds.y)
-        && near(rect.right - rect.left, bounds.width as i32)
-        && near(rect.bottom - rect.top, bounds.height as i32)
-}
-
 /// Keeps a software screen area for the session. A minimized window is left alone.
-fn guard(window: &Window, target: WindowTarget, placement_id: u32) {
+fn guard(hwnd: HWND, pid: u32, target: WindowTarget, placement_id: u32) {
     // HWND is not Send; the raw value is.
-    let raw = window.hwnd.0 as isize;
-    let pid = window.pid;
+    let raw = hwnd.0 as isize;
     thread::spawn(move || {
         let hwnd = HWND(raw as *mut c_void);
-        let started = Instant::now();
-        let mut fixes = 0;
-        while target.keep_in_area || started.elapsed() < STARTUP_GUARD_TIME {
-            thread::sleep(GUARD_INTERVAL);
-            if PLACEMENT.load(Ordering::SeqCst) != placement_id {
-                return;
-            }
-            let mut owner = 0;
-            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
-            if owner != pid {
-                return;
-            }
-            let mut rect = RECT::default();
-            let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
-            if unsafe { IsIconic(hwnd) }.as_bool()
-                || unsafe { GetWindowRect(hwnd, &mut rect) }.is_err()
-            {
-                continue;
-            }
-            if is_placed(style, rect, target.bounds) {
-                fixes = 0;
-                continue;
-            }
-            if fixes == GUARD_FIXES {
-                return;
-            }
-            fixes += 1;
-            let _ = make_borderless(hwnd, target.bounds);
-        }
+        let cancelled = || PLACEMENT.load(Ordering::SeqCst) != placement_id;
+        desktop::guard(
+            &Win32::new(),
+            hwnd,
+            pid,
+            target.bounds,
+            target.keep_in_area,
+            &cancelled,
+            TIMING,
+        );
     });
 }
 
@@ -1730,24 +1753,11 @@ mod tests {
     }
 
     #[test]
-    fn a_window_counts_as_placed_only_without_a_title_bar_and_on_the_area() {
-        let bounds = Bounds {
-            x: 1920,
-            y: 0,
-            width: 2560,
-            height: 1440,
-        };
-        let on_area = RECT {
-            left: 1921,
-            top: 0,
-            right: 4480,
-            bottom: 1440,
-        };
-        assert!(is_placed(WS_POPUP.0, on_area, bounds));
-        assert!(!is_placed(WS_POPUP.0 | WS_CAPTION.0, on_area, bounds));
-        assert!(!is_placed(WS_POPUP.0 | WS_THICKFRAME.0, on_area, bounds));
-        let moved = RECT { left: 0, ..on_area };
-        assert!(!is_placed(WS_POPUP.0, moved, bounds));
+    fn only_a_window_without_a_title_bar_or_sizing_frame_is_chromeless() {
+        // Where it sits is checked by bgd_logic::desktop::is_placed.
+        assert!(chromeless(WS_POPUP.0));
+        assert!(!chromeless(WS_POPUP.0 | WS_CAPTION.0));
+        assert!(!chromeless(WS_POPUP.0 | WS_THICKFRAME.0));
     }
 
     #[test]
