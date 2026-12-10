@@ -772,6 +772,10 @@ struct GuiApp {
     tray_tooltip: String,
     // Auto-hide was on and the Show taskbar button turned it off for now.
     taskbar_access: bool,
+    /// The taskbar's auto-hide state and when it was read. Asking Explorer is a
+    /// cross-process message that stalls while Explorer hangs, so the painted
+    /// frame reuses a recent answer instead of asking every frame.
+    taskbar_auto_hide_seen: Option<(Instant, bool)>,
     mode_transition: Option<ModeTransitionState>,
     activation_changes_resolution: bool,
     sound_player: sound::SoundPlayer,
@@ -1023,6 +1027,7 @@ impl GuiApp {
             hotkey_draft: String::new(),
             tray_tooltip: String::new(),
             taskbar_access: false,
+            taskbar_auto_hide_seen: None,
             mode_transition: None,
             activation_changes_resolution: true,
             sound_player: sound::SoundPlayer::default(),
@@ -1099,6 +1104,8 @@ impl GuiApp {
     }
 
     fn toggle_mode(&mut self, context: &egui::Context, frame: &mut eframe::Frame) {
+        // Switching modes turns auto-hide on or off.
+        self.taskbar_auto_hide_seen = None;
         let _switch_mark = SwitchMark::arm();
         self.errors.clear();
         self.apps_note.clear();
@@ -1579,7 +1586,22 @@ impl GuiApp {
 
     /// Gaming Mode may auto-hide the taskbar; this brings it back for now (it
     /// docks at the bottom of the screen area) and hides it again on a second press.
+    /// Auto-hide as Explorer reported it within the last two seconds.
+    fn taskbar_auto_hides(&mut self) -> bool {
+        const FRESH: Duration = Duration::from_secs(2);
+        let now = Instant::now();
+        match self.taskbar_auto_hide_seen {
+            Some((at, hides)) if now.duration_since(at) < FRESH => hides,
+            _ => {
+                let hides = app::taskbar_auto_hide_enabled();
+                self.taskbar_auto_hide_seen = Some((now, hides));
+                hides
+            }
+        }
+    }
+
     fn toggle_taskbar_access(&mut self) {
+        self.taskbar_auto_hide_seen = None;
         if self.taskbar_access {
             self.end_taskbar_access();
         } else if app::taskbar_auto_hide_enabled() {
@@ -1591,6 +1613,7 @@ impl GuiApp {
 
     /// Puts auto-hide back after a temporary Show taskbar. Idempotent.
     fn end_taskbar_access(&mut self) {
+        self.taskbar_auto_hide_seen = None;
         if std::mem::take(&mut self.taskbar_access) {
             app::set_taskbar_auto_hide_enabled(true);
             self.tray_taskbar_item.set_text(taskbar_access_label(false));
@@ -3781,7 +3804,7 @@ impl eframe::App for GuiApp {
             }))
             .show(ui, |ui| {
                 self.show_mode_button(ui, state);
-                if gaming_mode && (self.taskbar_access || app::taskbar_auto_hide_enabled()) {
+                if gaming_mode && (self.taskbar_access || self.taskbar_auto_hides()) {
                     ui.add_space(6.0);
                     let size = Vec2::new(ui.available_width(), 34.0);
                     let label = taskbar_access_label(self.taskbar_access);
