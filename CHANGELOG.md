@@ -35,6 +35,9 @@
   same clock tick as the game count as part of it; the borderless undo and the
   taskbar record survive more Windows failures.
 - A game that quits during the switch animation now ends Gaming Mode afterwards.
+- The tray's **Quit** is no longer ignored while Freeze, Quit other apps or Free
+  up memory runs: it happens when that finishes. Quit during the button
+  animation cancels the switch instead of launching the game first.
 - A crash mid-switch is finished on the next start (`switching.txt`).
 - Debug-build panics restore the desktop; `app.log` stays valid JSON.
 
