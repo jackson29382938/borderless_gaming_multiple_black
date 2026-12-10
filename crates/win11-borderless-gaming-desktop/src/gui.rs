@@ -20,7 +20,7 @@ use eframe::egui::{
 use raw_window_handle::RawWindowHandle;
 use tray_icon::{
     Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent,
-    menu::{ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem},
+    menu::{CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem},
 };
 use windows::{
     Win32::{
@@ -387,7 +387,7 @@ enum TrayIconState {
 
 struct TrayMenuItems {
     menu: Menu,
-    profiles: Vec<MenuItem>,
+    profiles: Vec<CheckMenuItem>,
     mode: MenuItem,
     mode_without_resolution: MenuItem,
     taskbar: MenuItem,
@@ -749,7 +749,7 @@ struct GuiApp {
     tray_icon_state: TrayIconState,
     tray_menu: Menu,
     // One entry per saved game, kept so the menu is rebuilt only when they change.
-    tray_profile_items: Vec<MenuItem>,
+    tray_profile_items: Vec<CheckMenuItem>,
     tray_profile_labels: Vec<String>,
     tray_mode_item: MenuItem,
     tray_mode_without_resolution_item: MenuItem,
@@ -1506,6 +1506,16 @@ impl GuiApp {
                     .insert(item, TRAY_PROFILE_MENU_POSITION + offset);
             }
             self.tray_profile_labels = labels;
+        }
+        // Windows flips a check item on every click, so the marks are reasserted
+        // from the selection each frame rather than trusted.
+        if !self.tray_profile_labels.is_empty() {
+            for (index, item) in self.tray_profile_items.iter().enumerate() {
+                let checked = tray_profile_checked(index, self.settings.selected_profile);
+                if item.is_checked() != checked {
+                    item.set_checked(checked);
+                }
+            }
         }
         let hotkey = self.exit_hotkey.is_some();
         let tooltip = tray_tooltip(state, hotkey);
@@ -3821,11 +3831,12 @@ fn tray_profile_labels(profiles: &[GameProfile]) -> Vec<String> {
 }
 
 /// The tray's saved-game entries; clicking one starts Gaming Mode for it.
-fn tray_profile_items(labels: &[String], enabled: bool) -> Vec<MenuItem> {
+fn tray_profile_items(labels: &[String], enabled: bool) -> Vec<CheckMenuItem> {
     if labels.is_empty() {
-        return vec![MenuItem::with_id(
+        return vec![CheckMenuItem::with_id(
             TRAY_NO_PROFILES_ID,
             "No saved games yet",
+            false,
             false,
             None,
         )];
@@ -3834,14 +3845,20 @@ fn tray_profile_items(labels: &[String], enabled: bool) -> Vec<MenuItem> {
         .iter()
         .enumerate()
         .map(|(index, label)| {
-            MenuItem::with_id(
+            CheckMenuItem::with_id(
                 format!("{TRAY_PROFILE_ID_PREFIX}{index}"),
                 tray_profile_text(label),
                 enabled,
+                false,
                 None,
             )
         })
         .collect()
+}
+
+/// The selected saved game carries the tray check mark.
+fn tray_profile_checked(index: usize, selected: Option<usize>) -> bool {
+    selected == Some(index)
 }
 
 /// A saved game's tray entry says what a click does: select it and switch.
@@ -5055,6 +5072,9 @@ mod tests {
         );
 
         assert_eq!(tray_profile_text("eldenring"), "Gaming Mode for eldenring");
+        assert!(tray_profile_checked(1, Some(1)));
+        assert!(!tray_profile_checked(0, Some(1)));
+        assert!(!tray_profile_checked(0, None));
         assert_eq!(tray_profile_index("profile:0"), Some(0));
         assert_eq!(tray_profile_index("profile:12"), Some(12));
         assert_eq!(tray_profile_index(TRAY_NO_PROFILES_ID), None);
