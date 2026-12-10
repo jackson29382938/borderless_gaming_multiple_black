@@ -943,6 +943,16 @@ impl GuiApp {
         let (quit_sender, quit_reports) = mpsc::channel();
         let (shortcut_sender, shortcut_events) = mpsc::channel();
 
+        // Windows minimized by a run that crashed or was closed in Gaming Mode.
+        // In Desktop Mode they are owed back now.
+        let window_layout = layout::Layout::load_saved().and_then(|windows| {
+            if gaming_mode {
+                Some(windows)
+            } else {
+                windows.restore();
+                None
+            }
+        });
         let saved_frame = game::load_saved_frame();
         let game_undo = if gaming_mode {
             saved_frame
@@ -1015,7 +1025,7 @@ impl GuiApp {
             exit_presses,
             running_apps: game::running_apps(),
             resolution_tool: ResolutionTool::default(),
-            window_layout: None,
+            window_layout,
             frozen_apps: 0,
             apps_note: String::new(),
             quit_candidates: Vec::new(),
@@ -1225,6 +1235,7 @@ impl GuiApp {
             let game_exe = self.selected_game_exe();
             let mut windows = layout::capture(only);
             windows.minimize(game_exe.as_deref().map(Path::new));
+            windows.save();
             self.window_layout = Some(windows);
         }
         if choices.make_monitor_primary {

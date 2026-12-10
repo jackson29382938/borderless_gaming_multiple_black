@@ -138,6 +138,61 @@ pub fn power_should_restore(record: PowerRecord, current: u128, high_plans: &[u1
     }
 }
 
+/// A window Gaming Mode minimized, with the placement to give it back
+/// (`window-layout.txt`). The pid and creation time prove after a restart that
+/// the handle still belongs to the same program.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WindowRecord {
+    pub hwnd: u64,
+    pub pid: u32,
+    pub created: u64,
+    pub flags: u32,
+    pub show_cmd: u32,
+    pub min: (i32, i32),
+    pub max: (i32, i32),
+    pub normal: RectRecord,
+}
+
+/// One line per window, topmost first.
+pub fn format_windows(windows: &[WindowRecord]) -> String {
+    windows
+        .iter()
+        .map(|w| {
+            let [left, top, right, bottom] = w.normal;
+            format!(
+                "{} {} {} {} {} {} {} {} {} {left} {top} {right} {bottom}\n",
+                w.hwnd, w.pid, w.created, w.flags, w.show_cmd, w.min.0, w.min.1, w.max.0, w.max.1
+            )
+        })
+        .collect()
+}
+
+/// Lines that are not exactly thirteen numbers, or name handle or pid 0, are skipped.
+pub fn parse_windows(text: &str) -> Vec<WindowRecord> {
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let mut next = || fields.next();
+            let record = WindowRecord {
+                hwnd: next()?.parse().ok()?,
+                pid: next()?.parse().ok()?,
+                created: next()?.parse().ok()?,
+                flags: next()?.parse().ok()?,
+                show_cmd: next()?.parse().ok()?,
+                min: (next()?.parse().ok()?, next()?.parse().ok()?),
+                max: (next()?.parse().ok()?, next()?.parse().ok()?),
+                normal: [
+                    next()?.parse().ok()?,
+                    next()?.parse().ok()?,
+                    next()?.parse().ok()?,
+                    next()?.parse().ok()?,
+                ],
+            };
+            (next().is_none() && record.hwnd != 0 && record.pid != 0).then_some(record)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,5 +320,30 @@ mod tests {
         };
         assert!(power_should_restore(old, ULTIMATE, &[HIGH, ULTIMATE]));
         assert!(!power_should_restore(old, BALANCED, &[HIGH, ULTIMATE]));
+    }
+
+    #[test]
+    fn window_records_round_trip_and_skip_junk() {
+        let window = WindowRecord {
+            hwnd: 0x0004_0a3c,
+            pid: 9120,
+            created: 133_900_000_000_000_000,
+            flags: 2,
+            show_cmd: 1,
+            min: (-32000, -32000),
+            max: (-1, -1),
+            normal: [-1920, 40, -200, 1000],
+        };
+        let other = WindowRecord {
+            hwnd: 77,
+            show_cmd: 2,
+            ..window
+        };
+        let text = format_windows(&[window, other]);
+        assert_eq!(parse_windows(&text), [window, other]);
+        let junk = format!(
+            "0 1 2 3 4 5 6 7 8 9 10 11 12\n1 0 2 3 4 5 6 7 8 9 10 11 12\n1 2 3\nx\n{text}1 2 3 4 5 6 7 8 9 10 11 12 13 14\n"
+        );
+        assert_eq!(parse_windows(&junk), [window, other]);
     }
 }

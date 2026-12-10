@@ -227,6 +227,14 @@ pub fn saved_monitor_missing<'a>(
     saved.is_some_and(|saved| attached.all(|id| id != saved))
 }
 
+/// Whether the panic hook should undo what the recovery files record. With
+/// `panic = "abort"` (release) any panic ends the process, so always. With
+/// unwinding (debug) only a panic on the UI thread ends the app; a worker thread
+/// panicking leaves Gaming Mode running and must not have its state pulled away.
+pub fn panic_should_restore(aborts: bool, on_main_thread: bool) -> bool {
+    aborts || on_main_thread
+}
+
 /// Average that does not overflow when the two edges are far apart.
 pub fn midpoint(a: i32, b: i32) -> i32 {
     ((i64::from(a) + i64::from(b)) / 2) as i32
@@ -379,6 +387,11 @@ fn json_escape(text: &str) -> String {
             '"' => out.push_str("\\\""),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            // Any other control character would make the line invalid JSON.
+            ch if u32::from(ch) < 0x20 || ch == '\u{7f}' => {
+                out.push_str(&format!("\\u{:04x}", u32::from(ch)));
+            }
             ch => out.push(ch),
         }
     }
@@ -715,5 +728,26 @@ mod tests {
         assert!(!saved_monitor_missing(Some("b"), attached.into_iter()));
         assert!(saved_monitor_missing(Some("c"), attached.into_iter()));
         assert!(saved_monitor_missing(Some("c"), std::iter::empty()));
+    }
+
+    #[test]
+    fn log_lines_stay_valid_json_with_control_characters() {
+        let line = format_log_line(0, "error", "tab\there\u{1}bell\u{7f}\"q\"\\");
+        assert!(line.ends_with('\n'));
+        let body = line.trim_end();
+        assert!(
+            !body
+                .chars()
+                .any(|ch| u32::from(ch) < 0x20 || ch == '\u{7f}')
+        );
+        assert!(body.contains(r#"tab\there\u0001bell\u007f\"q\"\\"#));
+    }
+
+    #[test]
+    fn worker_thread_panics_only_restore_when_the_process_aborts() {
+        assert!(panic_should_restore(true, false));
+        assert!(panic_should_restore(true, true));
+        assert!(panic_should_restore(false, true));
+        assert!(!panic_should_restore(false, false));
     }
 }
