@@ -111,6 +111,9 @@ change each step checks.
 - [ ] Start **Freeze other apps** and immediately press the restore hotkey. The
       note adds "The mode switch follows when this finishes.", the switch
       runs once the freeze is done, and Desktop Mode leaves no app frozen (#22).
+- [ ] Start **Quit other apps** and pick **Quit** in the tray right away. The
+      note adds "Quitting when this finishes."; when it is done, Desktop Mode
+      is restored (if Gaming Mode was on) and the app closes (#27).
 - [ ] With **Auto-freeze** on, enter Gaming Mode. "Auto-freeze paused N apps."
       appears once the game window has settled.
 

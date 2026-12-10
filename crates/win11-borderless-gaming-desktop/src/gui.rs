@@ -824,6 +824,9 @@ struct GuiApp {
     /// A mode switch asked for while a background cleanup ran (the hotkey, the
     /// tray or the button), with its change-resolution choice.
     toggle_after_cleanup: Option<bool>,
+    /// A tray Quit asked for while a switch or background cleanup ran. It wins
+    /// over a queued switch, since quitting restores Desktop Mode anyway.
+    quit_after_busy: bool,
     /// The previous process died mid-switch. Finish Desktop Mode on the first frame.
     restore_after_crash: bool,
 }
@@ -1070,6 +1073,7 @@ impl GuiApp {
             cleanup_running: false,
             deferred_game_exit: None,
             toggle_after_cleanup: None,
+            quit_after_busy: false,
             restore_after_crash,
         };
         app.refresh_resolution_tool();
@@ -1460,6 +1464,19 @@ impl GuiApp {
             (false, _) => ModeVisualState::Desktop,
             (true, _) => ModeVisualState::Gaming,
         }
+    }
+
+    /// The tray's Quit: restores Desktop Mode first, and stays open if that fails
+    /// so the error can be read and retried.
+    fn quit_from_tray(&mut self, context: &egui::Context, frame: &mut eframe::Frame) {
+        if self.settings.gaming_mode_active {
+            self.toggle_mode(context, frame);
+            if self.settings.gaming_mode_active || self.pending_resolution.is_some() {
+                return;
+            }
+        }
+        self.quitting = true;
+        context.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     fn request_mode_toggle(&mut self, context: &egui::Context, now: f64) {
@@ -3623,17 +3640,18 @@ impl eframe::App for GuiApp {
                     }
                 }
                 TrayCommand::Quit => {
-                    if self.cleanup_running || self.mode_transition.is_some() {
+                    if bgd_logic::quit_waits(self.mode_transition.is_some(), self.cleanup_running) {
+                        // Dropping it left Quit looking broken during the five
+                        // seconds of "Quit other apps".
+                        self.quit_after_busy = true;
+                        self.toggle_after_cleanup = None;
+                        const WAITING: &str = " Quitting when this finishes.";
+                        if self.cleanup_running && !self.apps_note.ends_with(WAITING) {
+                            self.apps_note.push_str(WAITING);
+                        }
                         continue;
                     }
-                    if self.settings.gaming_mode_active {
-                        self.toggle_mode(context, frame);
-                        if self.settings.gaming_mode_active || self.pending_resolution.is_some() {
-                            continue;
-                        }
-                    }
-                    self.quitting = true;
-                    context.send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.quit_from_tray(context, frame);
                 }
             }
         }
@@ -3672,6 +3690,11 @@ impl eframe::App for GuiApp {
 
         while let Ok(outcome) = self.cleanup_reports.try_recv() {
             self.finish_cleanup(outcome);
+        }
+        if self.quit_after_busy {
+            // Quitting restores Desktop Mode itself; a queued switch would only
+            // be undone again.
+            self.toggle_after_cleanup = None;
         }
         if !self.cleanup_running
             && let Some(change_resolution) = self.toggle_after_cleanup.take()
@@ -3757,6 +3780,14 @@ impl eframe::App for GuiApp {
                 }
                 bgd_logic::SwitchStep::Drop => self.clear_mode_transition(),
             }
+        }
+
+        if self.quit_after_busy
+            && !bgd_logic::quit_waits(self.mode_transition.is_some(), self.cleanup_running)
+        {
+            self.quit_after_busy = false;
+            self.quit_from_tray(context, frame);
+            gaming_mode = self.settings.gaming_mode_active;
         }
 
         if let Some(pid) = self.deferred_game_exit.take() {

@@ -210,6 +210,12 @@ pub fn toggle_request(switching: bool, cleanup_running: bool) -> ToggleRequest {
     }
 }
 
+/// A tray Quit waits for a running switch or background cleanup instead of
+/// being dropped; when it runs it restores Desktop Mode first, as always.
+pub fn quit_waits(switching: bool, cleanup_running: bool) -> bool {
+    switching || cleanup_running
+}
+
 pub fn pick_by_id<'a, T>(
     items: &'a [T],
     saved: Option<&str>,
@@ -736,6 +742,13 @@ mod tests {
         assert_eq!(toggle_request(false, true), ToggleRequest::Queue);
         assert_eq!(toggle_request(true, false), ToggleRequest::Ignore);
         assert_eq!(toggle_request(true, true), ToggleRequest::Ignore);
+    }
+
+    #[test]
+    fn a_tray_quit_waits_for_whatever_is_running() {
+        assert!(!quit_waits(false, false));
+        assert!(quit_waits(true, false));
+        assert!(quit_waits(false, true));
     }
 
     #[test]
