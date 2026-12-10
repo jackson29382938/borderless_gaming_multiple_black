@@ -821,6 +821,9 @@ struct GuiApp {
     cleanup_running: bool,
     /// A watched game quit while a switch was already on screen.
     deferred_game_exit: Option<u32>,
+    /// A mode switch asked for while a background cleanup ran (the hotkey, the
+    /// tray or the button), with its change-resolution choice.
+    toggle_after_cleanup: Option<bool>,
     /// The previous process died mid-switch. Finish Desktop Mode on the first frame.
     restore_after_crash: bool,
 }
@@ -1066,6 +1069,7 @@ impl GuiApp {
             cleanup_reports,
             cleanup_running: false,
             deferred_game_exit: None,
+            toggle_after_cleanup: None,
             restore_after_crash,
         };
         app.refresh_resolution_tool();
@@ -1468,8 +1472,19 @@ impl GuiApp {
         now: f64,
         change_resolution: bool,
     ) {
-        if self.mode_transition.is_some() || self.cleanup_running {
-            return;
+        match bgd_logic::toggle_request(self.mode_transition.is_some(), self.cleanup_running) {
+            bgd_logic::ToggleRequest::Start => {}
+            bgd_logic::ToggleRequest::Ignore => return,
+            bgd_logic::ToggleRequest::Queue => {
+                // Before the background freeze, this press would have waited in
+                // the queue; dropping it left the hotkey looking dead.
+                self.toggle_after_cleanup = Some(change_resolution);
+                const WAITING: &str = " The mode switch follows when this finishes.";
+                if !self.apps_note.ends_with(WAITING) {
+                    self.apps_note.push_str(WAITING);
+                }
+                return;
+            }
         }
         if !self.settings.gaming_mode_active
             && self
@@ -3659,6 +3674,11 @@ impl eframe::App for GuiApp {
 
         while let Ok(outcome) = self.cleanup_reports.try_recv() {
             self.finish_cleanup(outcome);
+        }
+        if !self.cleanup_running
+            && let Some(change_resolution) = self.toggle_after_cleanup.take()
+        {
+            self.request_mode_toggle_with_resolution(context, now, change_resolution);
         }
 
         self.sync_session_boost(context, now);

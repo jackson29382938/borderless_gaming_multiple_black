@@ -185,6 +185,27 @@ pub fn game_exit_action(
 }
 
 /// Saved id, otherwise the first monitor. `None` when nothing is attached.
+/// What a request to switch modes does right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToggleRequest {
+    Start,
+    /// A background cleanup (freeze, quit, trim) is running: switch when it ends,
+    /// so Desktop Mode never resumes apps that are still being frozen.
+    Queue,
+    /// A switch is already under way; a second press must not bounce it back.
+    Ignore,
+}
+
+pub fn toggle_request(switching: bool, cleanup_running: bool) -> ToggleRequest {
+    if switching {
+        ToggleRequest::Ignore
+    } else if cleanup_running {
+        ToggleRequest::Queue
+    } else {
+        ToggleRequest::Start
+    }
+}
+
 pub fn pick_by_id<'a, T>(
     items: &'a [T],
     saved: Option<&str>,
@@ -703,6 +724,14 @@ mod tests {
     fn midpoints_do_not_wrap_when_the_edges_are_far_apart() {
         assert_eq!(midpoint(i32::MAX - 10, i32::MAX - 4), i32::MAX - 7);
         assert_eq!(midpoint(-30, 10), -10);
+    }
+
+    #[test]
+    fn a_switch_asked_for_during_a_cleanup_waits_for_it() {
+        assert_eq!(toggle_request(false, false), ToggleRequest::Start);
+        assert_eq!(toggle_request(false, true), ToggleRequest::Queue);
+        assert_eq!(toggle_request(true, false), ToggleRequest::Ignore);
+        assert_eq!(toggle_request(true, true), ToggleRequest::Ignore);
     }
 
     #[test]
