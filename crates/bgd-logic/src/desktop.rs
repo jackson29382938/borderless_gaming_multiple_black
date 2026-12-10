@@ -250,150 +250,10 @@ pub fn guard<D: Desktop>(
 
 #[cfg(test)]
 mod tests {
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
 
     use super::*;
-
-    #[derive(Clone, Debug)]
-    struct FakeWindow {
-        hwnd: u32,
-        pid: u32,
-        rect: Rect,
-        app: bool,
-        title: bool,
-        minimized: bool,
-        chromeless: bool,
-    }
-
-    fn window(hwnd: u32, pid: u32, width: i32, height: i32) -> FakeWindow {
-        FakeWindow {
-            hwnd,
-            pid,
-            rect: Rect {
-                left: 100,
-                top: 100,
-                right: 100 + width,
-                bottom: 100 + height,
-            },
-            app: true,
-            title: true,
-            minimized: false,
-            chromeless: false,
-        }
-    }
-
-    type Script = Box<dyn Fn(Duration, &mut Vec<FakeWindow>)>;
-
-    /// A desktop whose windows change on a script as fake time passes.
-    struct Fake {
-        now: Cell<Duration>,
-        windows: RefCell<Vec<FakeWindow>>,
-        paths: HashMap<u32, &'static str>,
-        script: Script,
-        refuse_moves: bool,
-        moves: Cell<u32>,
-        raised: RefCell<Vec<u32>>,
-    }
-
-    impl Fake {
-        fn new(paths: &[(u32, &'static str)], script: Script) -> Self {
-            Self {
-                now: Cell::new(Duration::ZERO),
-                windows: RefCell::new(Vec::new()),
-                paths: paths.iter().copied().collect(),
-                script,
-                refuse_moves: false,
-                moves: Cell::new(0),
-                raised: RefCell::new(Vec::new()),
-            }
-        }
-
-        fn with(&self, hwnd: u32, change: impl FnOnce(&mut FakeWindow)) {
-            if let Some(window) = self
-                .windows
-                .borrow_mut()
-                .iter_mut()
-                .find(|w| w.hwnd == hwnd)
-            {
-                change(window);
-            }
-        }
-
-        fn get(&self, hwnd: u32) -> Option<FakeWindow> {
-            self.windows
-                .borrow()
-                .iter()
-                .find(|w| w.hwnd == hwnd)
-                .cloned()
-        }
-    }
-
-    impl Desktop for Fake {
-        type Window = u32;
-        type Error = &'static str;
-
-        fn top_level_windows(&self) -> Vec<TopWindow<u32>> {
-            self.windows
-                .borrow()
-                .iter()
-                .map(|w| TopWindow {
-                    hwnd: w.hwnd,
-                    pid: w.pid,
-                    area: i64::from(w.rect.right - w.rect.left)
-                        * i64::from(w.rect.bottom - w.rect.top),
-                })
-                .collect()
-        }
-        fn is_app_window(&self, hwnd: u32) -> bool {
-            self.get(hwnd).is_some_and(|w| w.app)
-        }
-        fn has_title(&self, hwnd: u32) -> bool {
-            self.get(hwnd).is_some_and(|w| w.title)
-        }
-        fn window_pid(&self, hwnd: u32) -> u32 {
-            self.get(hwnd).map_or(0, |w| w.pid)
-        }
-        fn process_path(&self, pid: u32) -> Option<PathBuf> {
-            self.paths.get(&pid).map(PathBuf::from)
-        }
-        fn is_minimized(&self, hwnd: u32) -> bool {
-            self.get(hwnd).is_some_and(|w| w.minimized)
-        }
-        fn window_rect(&self, hwnd: u32) -> Option<Rect> {
-            self.get(hwnd).map(|w| w.rect)
-        }
-        fn is_chromeless(&self, hwnd: u32) -> bool {
-            self.get(hwnd).is_some_and(|w| w.chromeless)
-        }
-        fn make_borderless(&self, hwnd: u32, bounds: Bounds) -> Result<(), &'static str> {
-            self.moves.set(self.moves.get() + 1);
-            if self.refuse_moves {
-                return Err("access denied");
-            }
-            self.with(hwnd, |w| {
-                w.chromeless = true;
-                w.minimized = false;
-                w.rect = Rect {
-                    left: bounds.x,
-                    top: bounds.y,
-                    right: bounds.x + bounds.width as i32,
-                    bottom: bounds.y + bounds.height as i32,
-                };
-            });
-            Ok(())
-        }
-        fn bring_to_front(&self, hwnd: u32) {
-            self.raised.borrow_mut().push(hwnd);
-        }
-        fn sleep(&self, duration: Duration) {
-            let now = self.now.get() + duration;
-            self.now.set(now);
-            (self.script)(now, &mut self.windows.borrow_mut());
-        }
-        fn elapsed(&self) -> Duration {
-            self.now.get()
-        }
-    }
+    use crate::fake::{Fake, Script, window};
 
     const TIMING: Timing = Timing {
         poll_interval: Duration::from_secs(1),
@@ -424,7 +284,8 @@ mod tests {
         // the launcher's closes at 5 s.
         let fake = Fake::new(
             &[(10, LAUNCHER), (20, SHIPPING)],
-            Box::new(|now, windows| {
+            Box::new(|now, world| {
+                let windows = &mut world.windows;
                 if now == secs(3) {
                     windows.push(window(1, 10, 2560, 1440));
                     windows.push(window(2, 20, 1280, 720));
@@ -461,7 +322,8 @@ mod tests {
                 (10, "C:/Games/X/start.exe"),
                 (30, "C:/Games/X/bin/x64/game.exe"),
             ],
-            Box::new(|now, windows| {
+            Box::new(|now, world| {
+                let windows = &mut world.windows;
                 if now == secs(2) {
                     windows.push(window(5, 30, 1920, 1080));
                     windows.push(window(6, 99, 3000, 2000)); // unrelated, bigger
@@ -486,7 +348,8 @@ mod tests {
     fn an_already_running_copy_is_found_by_its_path() {
         let fake = Fake::new(
             &[(40, "c:\\games\\x\\GAME.exe")],
-            Box::new(|_, windows| {
+            Box::new(|_, world| {
+                let windows = &mut world.windows;
                 if windows.is_empty() {
                     windows.push(window(7, 40, 800, 600));
                 }
@@ -508,7 +371,8 @@ mod tests {
     fn a_splash_that_keeps_changing_is_not_placed_until_one_window_stays() {
         let fake = Fake::new(
             &[(10, LAUNCHER)],
-            Box::new(|now, windows| {
+            Box::new(|now, world| {
+                let windows = &mut world.windows;
                 windows.clear();
                 let s = now.as_secs() as u32;
                 // A new splash every second until 5 s, then the game window.
@@ -534,7 +398,8 @@ mod tests {
     fn an_app_window_beats_a_bigger_owned_dialog() {
         let fake = Fake::new(
             &[(10, LAUNCHER)],
-            Box::new(|_, windows| {
+            Box::new(|_, world| {
+                let windows = &mut world.windows;
                 if windows.is_empty() {
                     let mut dialog = window(1, 10, 3000, 2000);
                     dialog.app = false;
@@ -558,7 +423,8 @@ mod tests {
 
         let fake = Fake::new(
             &[(1, "a.exe")],
-            Box::new(|_, windows| {
+            Box::new(|_, world| {
+                let windows = &mut world.windows;
                 if windows.is_empty() {
                     windows.push(window(1, 1, 800, 600));
                 }
@@ -577,7 +443,8 @@ mod tests {
     fn the_owner_is_never_the_launcher_once_it_has_handed_off() {
         let fake = Fake::new(
             &[(10, LAUNCHER), (20, SHIPPING), (30, "C:/Tools/overlay.exe")],
-            Box::new(|_, windows| {
+            Box::new(|_, world| {
+                let windows = &mut world.windows;
                 if windows.is_empty() {
                     windows.push(window(1, 10, 3000, 2000)); // launcher, biggest
                     windows.push(window(2, 20, 1280, 720));
@@ -612,14 +479,18 @@ mod tests {
 
     fn placed_game(script: Script) -> Fake {
         let fake = Fake::new(&[(20, SHIPPING)], script);
-        fake.windows.borrow_mut().push(window(2, 20, 1280, 720));
+        fake.world
+            .borrow_mut()
+            .windows
+            .push(window(2, 20, 1280, 720));
         place(&fake, 2, AREA).unwrap();
         fake
     }
 
     #[test]
     fn the_guard_puts_back_a_frame_the_game_restores_on_a_scene_change() {
-        let fake = placed_game(Box::new(|now, windows| {
+        let fake = placed_game(Box::new(|now, world| {
+            let windows = &mut world.windows;
             if now == secs(10) {
                 windows[0].chromeless = false;
                 windows[0].rect = Rect {
@@ -640,7 +511,8 @@ mod tests {
 
     #[test]
     fn the_guard_gives_up_on_a_game_that_fights_it() {
-        let fake = placed_game(Box::new(|_, windows| {
+        let fake = placed_game(Box::new(|_, world| {
+            let windows = &mut world.windows;
             windows[0].chromeless = false; // undone after every correction
         }));
         let end = guard(&fake, 2, 20, AREA, true, &|| false, TIMING);
@@ -650,7 +522,8 @@ mod tests {
 
     #[test]
     fn the_guard_leaves_a_minimized_game_alone_and_stops_when_it_closes() {
-        let fake = placed_game(Box::new(|now, windows| {
+        let fake = placed_game(Box::new(|now, world| {
+            let windows = &mut world.windows;
             if now == secs(5) {
                 windows[0].minimized = true;
                 windows[0].chromeless = false;
@@ -666,7 +539,8 @@ mod tests {
 
     #[test]
     fn the_guard_stops_when_a_reused_handle_belongs_to_another_process() {
-        let fake = placed_game(Box::new(|now, windows| {
+        let fake = placed_game(Box::new(|now, world| {
+            let windows = &mut world.windows;
             if now == secs(3) {
                 windows[0].pid = 77;
             }
@@ -686,7 +560,10 @@ mod tests {
     fn a_refused_move_is_reported_but_the_window_is_still_raised() {
         let mut fake = Fake::new(&[(20, SHIPPING)], Box::new(|_, _| {}));
         fake.refuse_moves = true;
-        fake.windows.borrow_mut().push(window(2, 20, 1280, 720));
+        fake.world
+            .borrow_mut()
+            .windows
+            .push(window(2, 20, 1280, 720));
         assert_eq!(place(&fake, 2, AREA), Err("access denied"));
         assert_eq!(*fake.raised.borrow(), [2]);
     }

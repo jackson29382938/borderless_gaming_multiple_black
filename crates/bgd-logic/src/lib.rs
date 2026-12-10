@@ -5,11 +5,14 @@
 
 pub mod boost;
 pub mod desktop;
+#[cfg(test)]
+mod fake;
 pub mod hotkey;
 pub mod launch;
 pub mod model;
 pub mod records;
 pub mod settings;
+pub mod shortcut;
 
 use std::{
     collections::HashMap,

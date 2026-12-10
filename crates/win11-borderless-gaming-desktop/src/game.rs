@@ -338,12 +338,15 @@ const TIMING: desktop::Timing = desktop::Timing {
 /// rules are tested there against a fake.
 struct Win32 {
     started: Instant,
+    /// The graphics-card counter, opened on first use (shortcut runs only).
+    gpu: std::cell::OnceCell<Option<GpuMeter>>,
 }
 
 impl Win32 {
     fn new() -> Self {
         Self {
             started: Instant::now(),
+            gpu: std::cell::OnceCell::new(),
         }
     }
 }
@@ -830,51 +833,15 @@ pub fn start(exe: &Path, target: Option<WindowTarget>) -> Result<Started, String
     })
 }
 
-/// What running a launcher shortcut came to.
-#[derive(Debug)]
-pub enum ShortcutEvent {
-    /// The game that is running, or that appeared after the shortcut ran.
-    Game(PathBuf),
-    Failed(String),
-}
-
-/// Programs a shortcut passes through on the way to the game: launchers and
-/// terminals outside the Windows folder (cmd, scripts and the shell live inside it).
-const LAUNCHER_PROCESSES: [&str; 16] = [
-    "battle.net.exe",
-    "ealauncher.exe",
-    "eadesktop.exe",
-    "epicgameslauncher.exe",
-    "epicwebhelper.exe",
-    "galaxyclient.exe",
-    "gameoverlayui.exe",
-    "openconsole.exe",
-    "pwsh.exe",
-    "steam.exe",
-    "steamerrorreporter.exe",
-    "steamservice.exe",
-    "steamwebhelper.exe",
-    "ubisoftconnect.exe",
-    "upc.exe",
-    "windowsterminal.exe",
-];
-
-/// Smaller windows are splash screens, login boxes and dialogs, not the game.
-const MIN_GAME_AREA: i64 = 640 * 360;
-/// Account switches and first-run updates make a launcher slow; this is the ceiling.
-const SHORTCUT_TIMEOUT: Duration = Duration::from_secs(300);
+pub use bgd_logic::shortcut::ShortcutEvent;
 
 pub fn is_shortcut(path: &Path) -> bool {
     path.extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"))
 }
 
-fn is_launcher(exe: &Path) -> bool {
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
-    bgd_logic::is_inside_dir(&exe.to_string_lossy(), &root)
-        || exe.file_name().is_some_and(|name| {
-            LAUNCHER_PROCESSES.contains(&name.to_string_lossy().to_lowercase().as_str())
-        })
+fn system_root() -> String {
+    std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned())
 }
 
 fn wide(path: &Path) -> Vec<u16> {
@@ -910,73 +877,6 @@ fn shell_open(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("Could not run {}: {error}", path.display()))
 }
 
-/// Each program that opened a window after `launched` (a FILETIME) with the area of
-/// its biggest one. Launchers, shells and windows too small for a game are skipped.
-fn new_windows(launched: u64) -> Vec<(PathBuf, i64)> {
-    let own = unsafe { GetCurrentProcessId() };
-    let mut programs: Vec<(PathBuf, i64)> = Vec::new();
-    let windows = top_level_windows().into_iter().filter(|window| {
-        window.pid != own && window.area >= MIN_GAME_AREA && is_app_window(window.hwnd)
-    });
-    for window in windows {
-        let Some(created) = ProcessIdentity::read(window.pid).map(|process| process.created) else {
-            continue;
-        };
-        let Some(exe) = process_path(window.pid).filter(|exe| !is_launcher(exe)) else {
-            continue;
-        };
-        if created < launched {
-            continue;
-        }
-        match programs
-            .iter_mut()
-            .find(|(known, _)| same_path(known, &exe))
-        {
-            Some(program) => program.1 = program.1.max(window.area),
-            None => programs.push((exe, window.area)),
-        }
-    }
-    programs
-}
-
-/// A program with a game-sized window, and how hard it has worked since it opened.
-#[derive(Clone, Debug)]
-struct Candidate {
-    exe: PathBuf,
-    area: i64,
-    /// One-second readings of its activity so far.
-    polls: u32,
-    /// Those readings added up: processor use (one core is 100) plus graphics-card use.
-    busy: f64,
-}
-
-/// The game among the programs that have a window now: the one we already expect,
-/// else the one that clearly works hardest (a game keeps the processor and the
-/// graphics card busy; an add-on, a launcher's window or a splash screen does not).
-/// `None` means keep watching.
-fn choose(candidates: &[Candidate], expected: &[PathBuf]) -> Option<usize> {
-    let busy = candidates
-        .iter()
-        .map(|candidate| bgd_logic::BusyWindow {
-            polls: candidate.polls,
-            busy: candidate.busy,
-            area: candidate.area,
-            expected: expected.iter().any(|exe| same_path(exe, &candidate.exe)),
-        })
-        .collect::<Vec<_>>();
-    bgd_logic::choose_busy(&busy)
-}
-
-/// Rates the programs that open windows after a shortcut ran.
-struct Watcher {
-    launched: u64,
-    gpu: Option<GpuMeter>,
-    seen: Vec<Candidate>,
-    /// Processor time of each pid at the previous poll (100 ns units).
-    cpu: HashMap<u32, u64>,
-    at: Instant,
-}
-
 /// Processor time a process has used, kernel and user, in 100 ns units.
 fn cpu_ticks(pid: u32) -> Option<u64> {
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
@@ -990,127 +890,66 @@ fn cpu_ticks(pid: u32) -> Option<u64> {
     Some(ticks(kernel) + ticks(user))
 }
 
-impl Watcher {
-    fn new(launched: u64) -> Self {
-        Self {
-            launched,
-            // ponytail: without graphics-card counters only processor use is compared.
-            gpu: GpuMeter::open(),
-            seen: Vec::new(),
-            cpu: HashMap::new(),
-            at: Instant::now(),
-        }
+impl bgd_logic::shortcut::ShortcutHost for Win32 {
+    fn own_pid(&self) -> u32 {
+        unsafe { GetCurrentProcessId() }
     }
 
-    /// Reads every new window and its program's activity since the last poll; the
-    /// game once it stands out.
-    fn poll(&mut self, expected: &[PathBuf]) -> Option<PathBuf> {
-        let gpu = self
-            .gpu
+    fn process_created(&self, pid: u32) -> Option<u64> {
+        ProcessIdentity::read(pid).map(|process| process.created)
+    }
+
+    fn copies(&self, exe: &Path) -> Vec<u32> {
+        copies(exe).into_iter().map(|(pid, _)| pid).collect()
+    }
+
+    fn cpu_ticks(&self, pid: u32) -> Option<u64> {
+        cpu_ticks(pid)
+    }
+
+    fn gpu_load(&self) -> HashMap<u32, f64> {
+        // ponytail: without graphics-card counters only processor use is compared.
+        self.gpu
+            .get_or_init(GpuMeter::open)
             .as_ref()
             .map(|meter| gpu_load(&meter.read()))
-            .unwrap_or_default();
-        let seconds = self.at.elapsed().as_secs_f64().max(0.001);
-        self.at = Instant::now();
-        let mut cpu = HashMap::new();
-        let mut current = Vec::new();
-        for (exe, area) in new_windows(self.launched) {
-            // Helper processes count: a game spreads its work over several.
-            let (mut busy, mut measured) = (0.0, false);
-            for (pid, _) in copies(&exe) {
-                let Some(ticks) = cpu_ticks(pid) else {
-                    continue;
-                };
-                cpu.insert(pid, ticks);
-                if let Some(before) = self.cpu.get(&pid) {
-                    measured = true;
-                    busy += ticks.saturating_sub(*before) as f64 / 1e7 / seconds * 100.0
-                        + gpu.get(&pid).copied().unwrap_or(0.0);
-                }
-            }
-            let index = self
-                .seen
-                .iter()
-                .position(|candidate| same_path(&candidate.exe, &exe))
-                .unwrap_or_else(|| {
-                    self.seen.push(Candidate {
-                        exe,
-                        area,
-                        polls: 0,
-                        busy: 0.0,
-                    });
-                    self.seen.len() - 1
-                });
-            let candidate = &mut self.seen[index];
-            candidate.area = area;
-            if measured {
-                candidate.polls += 1;
-                candidate.busy += busy;
-            }
-            current.push(candidate.clone());
-        }
-        self.cpu = cpu;
-        choose(&current, expected).map(|index| current.swap_remove(index).exe)
+            .unwrap_or_default()
+    }
+
+    fn system_time(&self) -> u64 {
+        let now = unsafe { GetSystemTimeAsFileTime() };
+        u64::from(now.dwHighDateTime) << 32 | u64::from(now.dwLowDateTime)
+    }
+
+    fn is_file(&self, path: &Path) -> bool {
+        path.is_file()
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        path.exists()
+    }
+
+    fn shortcut_target(&self, lnk: &Path) -> Result<Option<PathBuf>, String> {
+        shortcut_target(lnk)
+    }
+
+    fn shell_open(&self, lnk: &Path) -> Result<(), String> {
+        shell_open(lnk)
+    }
+
+    fn system_root(&self) -> String {
+        system_root()
     }
 }
 
+/// Runs the shortcut and watches for its game (`bgd_logic::shortcut`).
 fn run_shortcut(
     lnk: &Path,
     remembered: Option<PathBuf>,
     placement_id: u32,
 ) -> Option<ShortcutEvent> {
-    let failed = |message: String| Some(ShortcutEvent::Failed(message));
-    if !lnk.is_file() {
-        return failed(format!("The shortcut {} was not found.", lnk.display()));
-    }
-    let target = match shortcut_target(lnk) {
-        Ok(target) => target,
-        Err(error) => return failed(error),
-    };
-    if let Some(missing) = target.as_ref().filter(|target| !target.exists()) {
-        return failed(format!(
-            "The shortcut {} points to {}, which does not exist.",
-            lnk.display(),
-            missing.display()
-        ));
-    }
-    // The game this shortcut led to last time, or the shortcut's own target when
-    // that is the game itself.
-    let expected = remembered
-        .into_iter()
-        .chain(target.filter(|target| !is_launcher(target)))
-        .collect::<Vec<_>>();
-    // Never start a second copy of a game that is already up.
-    if let Some(running) = expected.iter().find(|exe| !copies(exe).is_empty()) {
-        return Some(ShortcutEvent::Game(running.clone()));
-    }
-
-    let now = unsafe { GetSystemTimeAsFileTime() };
-    let launched = u64::from(now.dwHighDateTime) << 32 | u64::from(now.dwLowDateTime);
-    if let Err(error) = shell_open(lnk) {
-        return failed(error);
-    }
-    // ponytail: the game is the new program that works hardest (processor plus
-    // graphics card) among those with a window, so an add-on that sits idle loses;
-    // a lone add-on that stays busy for about 20 seconds before the game's window
-    // opens would win, and "Forget" in the profile clears a wrong memory.
-    let mut watcher = Watcher::new(launched);
-    let deadline = Instant::now() + SHORTCUT_TIMEOUT;
-    while Instant::now() < deadline {
-        thread::sleep(POLL_INTERVAL);
-        if PLACEMENT.load(Ordering::SeqCst) != placement_id {
-            return None;
-        }
-        if let Some(game) = watcher.poll(&expected) {
-            return Some(ShortcutEvent::Game(game));
-        }
-    }
-    failed(format!(
-        "No game window appeared within {} minutes of running {}. If the game was already open, \
-         pick it from the open apps once.",
-        SHORTCUT_TIMEOUT.as_secs() / 60,
-        lnk.display()
-    ))
+    let cancelled = || PLACEMENT.load(Ordering::SeqCst) != placement_id;
+    bgd_logic::shortcut::run_shortcut(&Win32::new(), lnk, remembered, &cancelled, POLL_INTERVAL)
 }
 
 /// Runs the launcher shortcut `lnk` and reports, through `report`, the game it
@@ -1565,43 +1404,6 @@ mod tests {
     }
 
     #[test]
-    fn the_game_is_the_expected_exe_or_the_program_that_works_hardest() {
-        let program = |exe: &str, polls: u32, mean: f64| Candidate {
-            exe: PathBuf::from(exe),
-            area: 1,
-            polls,
-            busy: mean * f64::from(polls),
-        };
-        let addon = |polls, mean| program(r"C:\mx\addon.exe", polls, mean);
-        let game = |polls, mean| program(r"C:\mx\mxbikes.exe", polls, mean);
-        let pick = |candidates: &[Candidate], expected: &[&str]| {
-            let expected = expected.iter().map(PathBuf::from).collect::<Vec<_>>();
-            choose(candidates, &expected)
-        };
-
-        // The busy game beats an idle add-on that opened first (and is bigger).
-        let mut big_addon = addon(9, 1.0);
-        big_addon.area = 99;
-        assert_eq!(pick(&[big_addon, game(6, 40.0)], &[]), Some(1));
-        // A window with no measurements yet holds the decision back.
-        assert_eq!(pick(&[addon(9, 30.0), game(1, 90.0)], &[]), None);
-        // A close race waits, then the busiest is taken.
-        assert_eq!(pick(&[addon(9, 30.0), game(9, 40.0)], &[]), None);
-        assert_eq!(pick(&[addon(45, 30.0), game(45, 40.0)], &[]), Some(1));
-        // A lone window waits in case the game is still on its way.
-        assert_eq!(pick(&[addon(19, 30.0)], &[]), None);
-        assert_eq!(pick(&[addon(20, 30.0)], &[]), Some(0));
-        // An idle lone window is only taken at the end.
-        assert_eq!(pick(&[game(30, 1.0)], &[]), None);
-        assert_eq!(pick(&[game(45, 1.0)], &[]), Some(0));
-        // The remembered game wins at once, idle or not, whatever else is busy.
-        let remembered = [r"C:\MX\MXBikes.exe"];
-        assert_eq!(pick(&[addon(9, 90.0), game(1, 0.0)], &remembered), Some(1));
-        assert_eq!(pick(&[game(0, 0.0)], &remembered), None);
-        assert_eq!(pick(&[], &remembered), None);
-    }
-
-    #[test]
     fn a_shortcut_is_read_back_and_a_missing_one_is_reported() {
         let dir = temp_dir("shortcut");
         let (lnk, cmd) = (
@@ -1615,9 +1417,8 @@ mod tests {
 
         assert!(same_path(&target, cmd));
         assert!(is_shortcut(&lnk) && !is_shortcut(cmd));
-        // cmd is the stub, never the game; a Steam helper is a launcher too.
-        assert!(is_launcher(cmd) && is_launcher(Path::new(r"D:\Steam\steamwebhelper.exe")));
-        assert!(!is_launcher(Path::new(r"D:\Steam\mxbikes.exe")));
+        // cmd is the stub, never the game (the rest is tested in bgd_logic::shortcut).
+        assert!(bgd_logic::shortcut::is_launcher(cmd, &system_root()));
         assert!(matches!(missing, Some(ShortcutEvent::Failed(_))));
     }
 
