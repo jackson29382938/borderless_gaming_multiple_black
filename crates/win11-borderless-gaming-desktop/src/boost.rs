@@ -642,9 +642,8 @@ pub(crate) struct MemoryReport {
 /// standby list or the page file, and a program fetches back what it still uses.
 /// Launchers, voice chat, overlays, Windows itself and the game are left alone.
 ///
-/// ponytail: the standby list itself is not purged; that needs administrator
-/// rights and can slow the game's own loading. It runs on the calling thread, a
-/// fraction of a second for a typical desktop.
+/// The standby list itself is not purged; that needs administrator rights and
+/// can slow the game's own loading. The window calls this from a worker thread.
 pub(crate) fn free_memory(
     session: &Session,
     keep: &[String],

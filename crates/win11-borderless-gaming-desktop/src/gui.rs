@@ -813,9 +813,9 @@ struct GuiApp {
     // The apps the "Quit other apps except" list offered the last time it was refreshed.
     quit_candidates: Vec<game::RunningApp>,
     // Quit waits for the apps to go on its own thread and reports back here.
-    quit_sender: mpsc::Sender<Result<boost::QuitReport, String>>,
-    quit_reports: Receiver<Result<boost::QuitReport, String>>,
-    quit_running: bool,
+    cleanup_sender: mpsc::Sender<CleanupOutcome>,
+    cleanup_reports: Receiver<CleanupOutcome>,
+    cleanup_running: bool,
     /// A watched game quit while a switch was already on screen.
     deferred_game_exit: Option<u32>,
     /// The previous process died mid-switch. Finish Desktop Mode on the first frame.
@@ -961,7 +961,7 @@ impl GuiApp {
 
         let (game_exit_sender, game_exits) = mpsc::channel();
         let (exit_press_sender, exit_presses) = mpsc::channel();
-        let (quit_sender, quit_reports) = mpsc::channel();
+        let (cleanup_sender, cleanup_reports) = mpsc::channel();
         let (shortcut_sender, shortcut_events) = mpsc::channel();
 
         // Windows minimized by a run that crashed or was closed in Gaming Mode.
@@ -1056,9 +1056,9 @@ impl GuiApp {
             frozen_apps: 0,
             apps_note: String::new(),
             quit_candidates: Vec::new(),
-            quit_sender,
-            quit_reports,
-            quit_running: false,
+            cleanup_sender,
+            cleanup_reports,
+            cleanup_running: false,
             deferred_game_exit: None,
             restore_after_crash,
         };
@@ -1447,7 +1447,7 @@ impl GuiApp {
         now: f64,
         change_resolution: bool,
     ) {
-        if self.mode_transition.is_some() || self.quit_running {
+        if self.mode_transition.is_some() || self.cleanup_running {
             return;
         }
         if !self.settings.gaming_mode_active
@@ -1934,7 +1934,7 @@ impl GuiApp {
         let auto_freeze = features.auto_freeze && !self.auto_freeze_applied;
         let priority = features.boost_performance;
         let power = features.performance_power_on_ac;
-        if self.mode_transition.is_some() || self.quit_running {
+        if self.mode_transition.is_some() || self.cleanup_running {
             return;
         }
         const INTERVAL: Duration = Duration::from_secs(2);
@@ -2001,13 +2001,17 @@ impl GuiApp {
         if auto_freeze && stable_owner {
             self.auto_freeze_applied = true;
             if self.frozen_apps == 0 {
-                let result = self.cleanup_scope().and_then(|only| {
-                    boost::suspend_others(&game, only, &self.settings.quit_keep, true)
-                });
-                match result {
-                    Ok(count) => {
-                        self.frozen_apps = count;
-                        self.apps_note = format!("Auto-freeze paused {}.", app_count(count));
+                match self.cleanup_scope() {
+                    Ok(only) => {
+                        let keep = self.settings.quit_keep.clone();
+                        self.spawn_cleanup(
+                            context,
+                            "Auto-freeze is pausing other apps...",
+                            move || CleanupOutcome::Freeze {
+                                result: boost::suspend_others(&game, only, &keep, true),
+                                auto: true,
+                            },
+                        );
                     }
                     Err(error) => self.apps_note = error,
                 }
@@ -2691,7 +2695,7 @@ impl GuiApp {
         let frozen = self.frozen_apps > 0;
         let mut action = None;
         let mut resume = false;
-        ui.add_enabled_ui(self.mode_transition.is_none() && !self.quit_running, |ui| {
+        ui.add_enabled_ui(self.mode_transition.is_none() && !self.cleanup_running, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = GAP;
                 let label = if frozen { "Resume frozen apps" } else { "Freeze other apps" };
@@ -2815,7 +2819,7 @@ impl GuiApp {
         require_game: bool,
         context: &egui::Context,
     ) {
-        if self.mode_transition.is_some() || self.quit_running {
+        if self.mode_transition.is_some() || self.cleanup_running {
             return;
         }
         let only = match self.cleanup_scope() {
@@ -2825,36 +2829,81 @@ impl GuiApp {
                 return;
             }
         };
-        let keep = &self.settings.quit_keep;
+        let keep = self.settings.quit_keep.clone();
         match action {
             CleanupAction::Trim => {
-                self.apps_note = boost::free_memory(&game, keep, require_game)
-                    .map_or_else(|error| error, |report| memory_note(&report))
+                self.spawn_cleanup(context, "Freeing memory...", move || {
+                    CleanupOutcome::Trim(boost::free_memory(&game, &keep, require_game))
+                });
             }
-            CleanupAction::Freeze => match boost::suspend_others(&game, only, keep, require_game) {
-                Ok(count) => {
-                    self.frozen_apps = count;
-                    self.apps_note = format!("Froze {}.", app_count(count));
-                }
-                Err(error) => self.apps_note = error,
-            },
+            CleanupAction::Freeze => {
+                self.spawn_cleanup(context, "Freezing other apps...", move || {
+                    CleanupOutcome::Freeze {
+                        result: boost::suspend_others(&game, only, &keep, require_game),
+                        auto: false,
+                    }
+                });
+            }
             CleanupAction::Quit => {
                 if let Err(error) = boost::resume_all() {
                     self.apps_note = error;
                     return;
                 }
                 self.frozen_apps = 0;
-                self.quit_running = true;
-                self.apps_note = "Asking other apps to close, then forcing the rest...".to_owned();
-                let keep = keep.clone();
-                let (sender, context) = (self.quit_sender.clone(), context.clone());
-                thread::spawn(move || {
-                    let report = boost::close_others(&game, only, &keep, require_game);
-                    let _ = sender.send(report);
-                    context.request_repaint();
-                });
+                self.spawn_cleanup(
+                    context,
+                    "Asking other apps to close, then forcing the rest...",
+                    move || {
+                        CleanupOutcome::Quit(boost::close_others(&game, only, &keep, require_game))
+                    },
+                );
             }
         }
+    }
+
+    /// Runs a cleanup off the UI thread: walking and trimming or pausing every
+    /// process can take long enough on a busy machine to freeze the window.
+    /// While it runs, mode switches and other cleanups wait (`cleanup_running`),
+    /// so Desktop Mode cannot resume apps that are still being frozen.
+    fn spawn_cleanup(
+        &mut self,
+        context: &egui::Context,
+        note: &str,
+        work: impl FnOnce() -> CleanupOutcome + Send + 'static,
+    ) {
+        self.cleanup_running = true;
+        self.apps_note = note.to_owned();
+        let (sender, context) = (self.cleanup_sender.clone(), context.clone());
+        thread::spawn(move || {
+            let _ = sender.send(work());
+            context.request_repaint();
+        });
+    }
+
+    fn finish_cleanup(&mut self, outcome: CleanupOutcome) {
+        self.cleanup_running = false;
+        self.apps_note = match outcome {
+            CleanupOutcome::Quit(report) => {
+                report.map_or_else(|error| error, |report| quit_note(&report))
+            }
+            CleanupOutcome::Trim(report) => {
+                report.map_or_else(|error| error, |report| memory_note(&report))
+            }
+            CleanupOutcome::Freeze {
+                result: Ok(count),
+                auto,
+            } => {
+                self.frozen_apps = count;
+                if auto {
+                    format!("Auto-freeze paused {}.", app_count(count))
+                } else {
+                    format!("Froze {}.", app_count(count))
+                }
+            }
+            CleanupOutcome::Freeze {
+                result: Err(error), ..
+            } => error,
+        };
     }
 
     fn show_keep_list(&mut self, ui: &mut egui::Ui) -> bool {
@@ -3529,7 +3578,7 @@ impl eframe::App for GuiApp {
                     }
                 }
                 TrayCommand::Quit => {
-                    if self.quit_running || self.mode_transition.is_some() {
+                    if self.cleanup_running || self.mode_transition.is_some() {
                         continue;
                     }
                     if self.settings.gaming_mode_active {
@@ -3559,7 +3608,7 @@ impl eframe::App for GuiApp {
         while let Ok(pid) = self.game_exits.try_recv() {
             match bgd_logic::game_exit_action(
                 self.settings.gaming_mode_active,
-                self.mode_transition.is_some() || self.quit_running,
+                self.mode_transition.is_some() || self.cleanup_running,
                 self.watched_pid,
                 pid,
             ) {
@@ -3576,12 +3625,8 @@ impl eframe::App for GuiApp {
             self.shortcut_finished(context, event);
         }
 
-        while let Ok(report) = self.quit_reports.try_recv() {
-            self.quit_running = false;
-            self.apps_note = match report {
-                Ok(report) => quit_note(&report),
-                Err(error) => error,
-            };
+        while let Ok(outcome) = self.cleanup_reports.try_recv() {
+            self.finish_cleanup(outcome);
         }
 
         self.sync_session_boost(context, now);
@@ -3667,7 +3712,7 @@ impl eframe::App for GuiApp {
         if let Some(pid) = self.deferred_game_exit.take() {
             match bgd_logic::game_exit_action(
                 gaming_mode,
-                self.mode_transition.is_some() || self.quit_running,
+                self.mode_transition.is_some() || self.cleanup_running,
                 self.watched_pid,
                 pid,
             ) {
@@ -3825,6 +3870,16 @@ fn native_window_handle(window: &impl raw_window_handle::HasWindowHandle) -> Opt
         RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as *mut _)),
         _ => None,
     }
+}
+
+/// What a background cleanup reports back to the UI thread.
+enum CleanupOutcome {
+    Quit(Result<boost::QuitReport, String>),
+    Trim(Result<boost::MemoryReport, String>),
+    Freeze {
+        result: Result<usize, String>,
+        auto: bool,
+    },
 }
 
 fn push_unique_error(errors: &mut Vec<String>, error: String) {
