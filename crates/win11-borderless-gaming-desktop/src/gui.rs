@@ -755,6 +755,9 @@ struct GuiApp {
     tray_mode_without_resolution_item: MenuItem,
     tray_taskbar_item: MenuItem,
     tray_menu_state: ModeVisualState,
+    /// Whether the mode item currently names the restore hotkey.
+    tray_hotkey_hint: bool,
+    tray_tooltip: String,
     // Auto-hide was on and the Show taskbar button turned it off for now.
     taskbar_access: bool,
     mode_transition: Option<ModeTransitionState>,
@@ -995,6 +998,8 @@ impl GuiApp {
             tray_mode_without_resolution_item: tray_menu_items.mode_without_resolution,
             tray_taskbar_item: tray_menu_items.taskbar,
             tray_menu_state: mode_state,
+            tray_hotkey_hint: false,
+            tray_tooltip: String::new(),
             taskbar_access: false,
             mode_transition: None,
             activation_changes_resolution: true,
@@ -1502,7 +1507,12 @@ impl GuiApp {
             }
             self.tray_profile_labels = labels;
         }
-        if !rebuilt && state == self.tray_menu_state {
+        let hotkey = self.exit_hotkey.is_some();
+        let tooltip = tray_tooltip(state, hotkey);
+        if tooltip != self.tray_tooltip && self.tray_icon.set_tooltip(Some(&tooltip)).is_ok() {
+            self.tray_tooltip = tooltip;
+        }
+        if !rebuilt && state == self.tray_menu_state && hotkey == self.tray_hotkey_hint {
             return;
         }
 
@@ -1513,7 +1523,13 @@ impl GuiApp {
             }
         }
         let (label, enabled) = tray_mode_menu_presentation(state);
+        let label = if hotkey && matches!(state, ModeVisualState::Gaming) {
+            format!("{label}  ({})", hotkey::LABEL)
+        } else {
+            label
+        };
         self.tray_mode_item.set_text(label);
+        self.tray_hotkey_hint = hotkey;
         self.tray_mode_item.set_enabled(enabled);
         self.tray_mode_without_resolution_item.set_enabled(desktop);
         self.tray_taskbar_item
@@ -1818,6 +1834,15 @@ impl GuiApp {
                 let _ = sender.send(());
                 context.request_repaint();
             });
+            if self.exit_hotkey.is_none() {
+                push_unique_error(
+                    &mut self.errors,
+                    format!(
+                        "{} is in use by another app, so it cannot restore the desktop. Use the tray icon instead.",
+                        hotkey::LABEL
+                    ),
+                );
+            }
         }
     }
 
@@ -3811,12 +3836,17 @@ fn tray_profile_items(labels: &[String], enabled: bool) -> Vec<MenuItem> {
         .map(|(index, label)| {
             MenuItem::with_id(
                 format!("{TRAY_PROFILE_ID_PREFIX}{index}"),
-                label,
+                tray_profile_text(label),
                 enabled,
                 None,
             )
         })
         .collect()
+}
+
+/// A saved game's tray entry says what a click does: select it and switch.
+fn tray_profile_text(label: &str) -> String {
+    format!("Gaming Mode for {label}")
 }
 
 const fn taskbar_access_label(shown: bool) -> &'static str {
@@ -4730,6 +4760,21 @@ fn tray_mode_menu_presentation(state: ModeVisualState) -> (String, bool) {
     }
 }
 
+/// The tray tooltip says which mode is on, and how to leave Gaming Mode from a
+/// full-screen game.
+fn tray_tooltip(state: ModeVisualState, hotkey: bool) -> String {
+    let status = match state {
+        ModeVisualState::Desktop | ModeVisualState::EnterPressed => "Desktop Mode".to_owned(),
+        ModeVisualState::Activating => "switching to Gaming Mode…".to_owned(),
+        ModeVisualState::Gaming | ModeVisualState::RestorePressed if hotkey => {
+            format!("Gaming Mode ({} restores the desktop)", hotkey::LABEL)
+        }
+        ModeVisualState::Gaming | ModeVisualState::RestorePressed => "Gaming Mode".to_owned(),
+        ModeVisualState::Restoring => "restoring Desktop Mode…".to_owned(),
+    };
+    format!("{APP_TITLE}: {status}")
+}
+
 const fn tray_default_command() -> TrayCommand {
     TrayCommand::Open
 }
@@ -5013,6 +5058,7 @@ mod tests {
             ["eldenring", "Tom && Jerry", "Profile 3"]
         );
 
+        assert_eq!(tray_profile_text("eldenring"), "Gaming Mode for eldenring");
         assert_eq!(tray_profile_index("profile:0"), Some(0));
         assert_eq!(tray_profile_index("profile:12"), Some(12));
         assert_eq!(tray_profile_index(TRAY_NO_PROFILES_ID), None);
@@ -5562,6 +5608,36 @@ mod tests {
             tray_mode_menu_presentation(ModeVisualState::Restoring),
             ("Restoring…".to_owned(), false)
         );
+    }
+
+    #[test]
+    fn tray_tooltip_names_the_mode_and_the_restore_hotkey_only_when_held() {
+        assert_eq!(
+            tray_tooltip(ModeVisualState::Desktop, true),
+            "Borderless Gaming Desktop: Desktop Mode"
+        );
+        assert_eq!(
+            tray_tooltip(ModeVisualState::Gaming, true),
+            "Borderless Gaming Desktop: Gaming Mode (Ctrl+Alt+G restores the desktop)"
+        );
+        assert_eq!(
+            tray_tooltip(ModeVisualState::Gaming, false),
+            "Borderless Gaming Desktop: Gaming Mode"
+        );
+        assert!(
+            tray_tooltip(ModeVisualState::Restoring, true).ends_with("restoring Desktop Mode…")
+        );
+        // Windows cuts notification-area tooltips at 127 characters.
+        for state in [
+            ModeVisualState::Desktop,
+            ModeVisualState::EnterPressed,
+            ModeVisualState::Activating,
+            ModeVisualState::Gaming,
+            ModeVisualState::RestorePressed,
+            ModeVisualState::Restoring,
+        ] {
+            assert!(tray_tooltip(state, true).encode_utf16().count() < 128);
+        }
     }
 
     #[test]
