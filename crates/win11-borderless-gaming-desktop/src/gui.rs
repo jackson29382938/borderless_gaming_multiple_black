@@ -1613,7 +1613,11 @@ impl GuiApp {
         let previous = self.restore_hotkey().to_string();
         remove_errors_containing(&mut self.errors, &hotkey_in_use_message(&previous));
         self.settings.restore_hotkey = label.clone();
-        if self.settings.gaming_mode_active {
+        if bgd_logic::hotkey::hotkey_wanted(
+            self.settings.gaming_mode_active,
+            self.settings.hotkey_enters_gaming,
+        ) {
+            // Held now: swap the live registration; a conflict is reported by the sync.
             self.exit_hotkey = None;
             self.exit_hotkey_tried = false;
         } else if hotkey::ExitHotkey::register(keys, || {}).is_none() {
@@ -1879,7 +1883,10 @@ impl GuiApp {
     /// Holds the exit hotkey exactly while Gaming Mode is on; a combination another
     /// app owns is tried once per Gaming Mode session, not every frame.
     fn sync_exit_hotkey(&mut self, context: &egui::Context) {
-        if !self.settings.gaming_mode_active {
+        if !bgd_logic::hotkey::hotkey_wanted(
+            self.settings.gaming_mode_active,
+            self.settings.hotkey_enters_gaming,
+        ) {
             self.exit_hotkey = None;
             self.exit_hotkey_tried = false;
         } else if !self.exit_hotkey_tried {
@@ -3240,6 +3247,16 @@ impl GuiApp {
         if hotkey_response.lost_focus() {
             self.apply_hotkey_draft();
         }
+        let enters = accent_checkbox(
+            ui,
+            &mut self.settings.hotkey_enters_gaming,
+            "The hotkey also starts Gaming Mode with the selected game",
+        );
+        if enters.changed() {
+            // Re-registered (or released) by the next frame's sync.
+            self.exit_hotkey = None;
+            self.exit_hotkey_tried = false;
+        }
 
         let previous_transparency = self.settings.window_transparency;
         let transparency_response =
@@ -3548,7 +3565,12 @@ impl eframe::App for GuiApp {
         self.sync_session_boost(context, now);
         self.sync_exit_hotkey(context);
         while self.exit_presses.try_recv().is_ok() {
-            if self.settings.gaming_mode_active {
+            // In Desktop Mode (opt-in) this starts the selected game's Gaming Mode.
+            if bgd_logic::hotkey::press_switches_mode(
+                self.settings.gaming_mode_active,
+                self.settings.hotkey_enters_gaming,
+                self.mode_transition.is_some(),
+            ) {
                 self.request_mode_toggle(context, now);
             }
         }
@@ -4848,7 +4870,10 @@ fn hotkey_in_use_message(keys: &str) -> String {
 
 fn tray_tooltip(state: ModeVisualState, hotkey: Option<&str>) -> String {
     let status = match state {
-        ModeVisualState::Desktop | ModeVisualState::EnterPressed => "Desktop Mode".to_owned(),
+        ModeVisualState::Desktop | ModeVisualState::EnterPressed => match hotkey {
+            Some(keys) => format!("Desktop Mode ({keys} starts Gaming Mode)"),
+            None => "Desktop Mode".to_owned(),
+        },
         ModeVisualState::Activating => "switching to Gaming Mode…".to_owned(),
         ModeVisualState::Gaming | ModeVisualState::RestorePressed if hotkey.is_some() => {
             format!(
@@ -5529,8 +5554,13 @@ mod tests {
     #[test]
     fn tray_tooltip_names_the_mode_and_the_restore_hotkey_only_when_held() {
         assert_eq!(
-            tray_tooltip(ModeVisualState::Desktop, Some("Ctrl+Alt+G")),
+            tray_tooltip(ModeVisualState::Desktop, None),
             "Borderless Gaming Desktop: Desktop Mode"
+        );
+        // Only held in Desktop Mode when the user opted in to starting with it.
+        assert_eq!(
+            tray_tooltip(ModeVisualState::Desktop, Some("Ctrl+Alt+G")),
+            "Borderless Gaming Desktop: Desktop Mode (Ctrl+Alt+G starts Gaming Mode)"
         );
         assert_eq!(
             tray_tooltip(ModeVisualState::Gaming, Some("Ctrl+Alt+G")),

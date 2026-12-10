@@ -132,6 +132,11 @@ hotkey**: Ctrl, Alt or Win (Shift optional) plus a letter, a digit or F1–F24,
 for example `Ctrl+Shift+F12`. A combination another app already owns is reported
 as soon as you enter it.
 
+Optionally (off by default), **The hotkey also starts Gaming Mode with the
+selected game** makes the same combination switch into Gaming Mode from Desktop
+Mode, with the game last selected in the window or the tray. The hotkey is then
+held all the time, not only during Gaming Mode.
+
 The primary-display switch only happens when the chosen monitor is not already
 primary. It is checked with Windows before it is applied, keeps the monitors'
 physical layout, and the original primary is remembered on disk so Desktop Mode

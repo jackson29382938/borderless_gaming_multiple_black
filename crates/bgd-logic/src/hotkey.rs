@@ -142,6 +142,18 @@ fn parse_key(upper: &str) -> Option<Key> {
     }
 }
 
+/// Whether the global hotkey should be held: always in Gaming Mode, and in
+/// Desktop Mode only when the user opted in to starting Gaming Mode with it.
+pub fn hotkey_wanted(gaming: bool, enters_gaming: bool) -> bool {
+    gaming || enters_gaming
+}
+
+/// Whether a press switches modes. In Gaming Mode it always restores; in
+/// Desktop Mode only with the opt-in, and never while a switch is under way.
+pub fn press_switches_mode(gaming: bool, enters_gaming: bool, switching: bool) -> bool {
+    !switching && (gaming || enters_gaming)
+}
+
 /// The saved hotkey, or the default when the saved text no longer parses.
 pub fn restore_hotkey_or_default(saved: &str) -> Hotkey {
     parse_hotkey(saved).unwrap_or_else(|_| default_restore_hotkey())
@@ -204,6 +216,18 @@ mod tests {
         ] {
             assert!(parse_hotkey(text).is_err(), "{text:?} should be refused");
         }
+    }
+
+    #[test]
+    fn the_hotkey_only_starts_gaming_mode_when_opted_in() {
+        assert!(hotkey_wanted(true, false));
+        assert!(hotkey_wanted(false, true));
+        assert!(!hotkey_wanted(false, false));
+        assert!(press_switches_mode(true, false, false));
+        assert!(!press_switches_mode(false, false, false));
+        assert!(press_switches_mode(false, true, false));
+        assert!(!press_switches_mode(false, true, true));
+        assert!(!press_switches_mode(true, false, true));
     }
 
     #[test]

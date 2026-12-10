@@ -177,6 +177,8 @@ pub struct Settings {
     pub tray_close_notice_acknowledged: bool,
     /// The global hotkey that leaves Gaming Mode, as typed ("Ctrl+Alt+G").
     pub restore_hotkey: String,
+    /// Off by default: the hotkey also starts Gaming Mode with the selected game.
+    pub hotkey_enters_gaming: bool,
 }
 
 const fn legacy_settings_version() -> u8 {
@@ -213,6 +215,7 @@ impl Default for Settings {
             window_transparency: 0,
             tray_close_notice_acknowledged: false,
             restore_hotkey: crate::hotkey::DEFAULT_RESTORE_HOTKEY.to_owned(),
+            hotkey_enters_gaming: false,
         }
     }
 }
@@ -443,6 +446,7 @@ mod tests {
     fn settings_saved_before_the_hotkey_setting_use_ctrl_alt_g() {
         let loaded = decode_settings(Some("(settings_version:2)"));
         assert_eq!(loaded.settings.restore_hotkey, "Ctrl+Alt+G");
+        assert!(!loaded.settings.hotkey_enters_gaming);
         let custom = decode_settings(Some(r#"(settings_version:2,restore_hotkey:"Alt+F10")"#));
         assert_eq!(custom.settings.restore_hotkey, "Alt+F10");
     }
