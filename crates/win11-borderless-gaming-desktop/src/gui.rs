@@ -192,8 +192,18 @@ struct SwitchMark(Option<PathBuf>);
 impl SwitchMark {
     fn arm() -> Self {
         let path = recovery_file(SWITCHING_FILE);
-        if let Some(path) = &path {
-            let _ = fs::write(path, "1\n");
+        match &path {
+            Some(path) => {
+                if let Err(error) = fs::write(path, "1\n") {
+                    crate::journal::error(&format!(
+                        "Could not write the switch marker {}: {error}",
+                        path.display()
+                    ));
+                }
+            }
+            None => {
+                crate::journal::error("Could not create the recovery folder for the switch marker.")
+            }
         }
         Self(path)
     }
@@ -835,7 +845,6 @@ impl GuiApp {
             let message = format!(
                 "Saved settings could not be read and were reset to the defaults ({error}).{kept}"
             );
-            crate::journal::error(&message);
             errors.push(message);
         }
         if settings.settings_version < CURRENT_SETTINGS_VERSION {
@@ -983,8 +992,11 @@ impl GuiApp {
         if restore_after_crash {
             let message =
                 "The last mode switch was interrupted. Restoring Desktop Mode.".to_owned();
-            crate::journal::error(&message);
             errors.push(message);
+        }
+        // Everything shown at start-up also goes to app.log for bug reports.
+        for error in &errors {
+            crate::journal::error(error);
         }
 
         let mut app = Self {
@@ -1118,10 +1130,10 @@ impl GuiApp {
             area::release();
             match boost::resume_all() {
                 Ok(()) => self.frozen_apps = 0,
-                Err(error) => self.errors.push(error),
+                Err(error) => push_unique_error(&mut self.errors, error),
             }
             if let Err(error) = perf::release() {
-                self.errors.push(error);
+                push_unique_error(&mut self.errors, error);
             }
         }
         let choices = if was_enabled {
@@ -1141,10 +1153,13 @@ impl GuiApp {
             if self.gaming_monitor_missing()
                 && let Some(monitor) = self.target_monitor()
             {
-                self.errors.push(format!(
-                    "The saved Gaming Mode display is not connected, so Gaming Mode used {} instead.",
-                    monitor.label
-                ));
+                push_unique_error(
+                    &mut self.errors,
+                    format!(
+                        "The saved Gaming Mode display is not connected, so Gaming Mode used {} instead.",
+                        monitor.label
+                    ),
+                );
             }
             let previous_pending_resolution = self.settings.pending_resolution;
             let previous_output_snapshot = self.settings.output_before_activation.clone();
@@ -1181,7 +1196,7 @@ impl GuiApp {
                 match audio::default_output_snapshot() {
                     Ok(snapshot) => self.settings.output_before_activation = Some(snapshot),
                     Err(error) => {
-                        self.errors.push(error);
+                        push_unique_error(&mut self.errors, error);
                         self.begin_fixed_size_settle(context);
                         return;
                     }
@@ -1223,9 +1238,12 @@ impl GuiApp {
                 self.settings.driver_restore = previous_driver_restore;
                 self.settings.output_before_activation = previous_output_snapshot;
                 self.settings.primary_before_activation = previous_primary;
-                self.errors.push(format!(
-                    "Gaming Mode was not activated because its recovery state could not be saved: {error}"
-                ));
+                push_unique_error(
+                    &mut self.errors,
+                    format!(
+                        "Gaming Mode was not activated because its recovery state could not be saved: {error}"
+                    ),
+                );
                 self.begin_fixed_size_settle(context);
                 return;
             }
@@ -1368,7 +1386,9 @@ impl GuiApp {
         }
 
         // Keeps a failed trial revert reported above.
-        self.errors.extend(errors);
+        for error in errors {
+            push_unique_error(&mut self.errors, error);
+        }
         self.refresh_resolution_tool();
         if let Err(error) = self.persist_mode_state(frame) {
             push_unique_error(
@@ -1494,9 +1514,7 @@ impl GuiApp {
             Ok(()) => self.tray_icon_state = state,
             Err(error) => {
                 let message = format!("Could not update the system-tray status icon: {error}");
-                if !self.errors.contains(&message) {
-                    self.errors.push(message);
-                }
+                push_unique_error(&mut self.errors, message);
             }
         }
     }
@@ -1840,12 +1858,14 @@ impl GuiApp {
         let started = match game::start(&exe, target) {
             Ok(started) => started,
             Err(error) => {
-                self.errors.push(error);
+                push_unique_error(&mut self.errors, error);
                 return;
             }
         };
         let pid = started.pid;
-        self.errors.extend(started.warning);
+        if let Some(warning) = started.warning {
+            push_unique_error(&mut self.errors, warning);
+        }
         self.active_game = Some(game::Session::new(
             Some(exe),
             started.root,
@@ -1870,7 +1890,7 @@ impl GuiApp {
             context.request_repaint();
         }) {
             Ok(()) => self.watched_pid = Some(pid),
-            Err(error) => self.errors.push(error),
+            Err(error) => push_unique_error(&mut self.errors, error),
         }
         // Keep the undo even when the process cannot be watched, so Desktop Mode
         // can still put the frame back. Dropping it here leaves the window borderless.
@@ -2635,17 +2655,19 @@ impl GuiApp {
                 self.pending_resolution = None;
             }
             if let Err(error) = self.persist_mode_state(frame) {
-                self.errors.push(format!(
-                    "Could not save the updated Gaming resolution: {error}"
-                ));
+                push_unique_error(
+                    &mut self.errors,
+                    format!("Could not save the updated Gaming resolution: {error}"),
+                );
             }
         }
         if self.settings.gaming_output_device_id != previous_output_device {
             self.errors.clear();
             if let Err(error) = self.persist_mode_state(frame) {
-                self.errors.push(format!(
-                    "Could not save the updated Gaming audio output: {error}"
-                ));
+                push_unique_error(
+                    &mut self.errors,
+                    format!("Could not save the updated Gaming audio output: {error}"),
+                );
             }
         }
     }
