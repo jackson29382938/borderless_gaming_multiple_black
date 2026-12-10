@@ -102,6 +102,29 @@ pub struct DriverRestore {
     pub mode: Mode,
 }
 
+/// How the desktop looked before Gaming Mode changed it. Each part is only read
+/// when that action is on. A missing part (state saved by an older release)
+/// restores the way older releases did: icons shown and the picture enabled.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct DesktopLook {
+    pub icons_visible: Option<bool>,
+    /// Off when the desktop was already a solid colour.
+    pub wallpaper_enabled: Option<bool>,
+    /// The solid background colour as a Win32 `COLORREF` (0x00BBGGRR).
+    pub background_color: Option<u32>,
+}
+
+impl DesktopLook {
+    pub fn icons_to_restore(self) -> bool {
+        self.icons_visible.unwrap_or(true)
+    }
+
+    pub fn wallpaper_to_restore(self) -> bool {
+        self.wallpaper_enabled.unwrap_or(true)
+    }
+}
+
 /// One saved game: what to launch and the settings to launch it with.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
@@ -126,6 +149,7 @@ pub struct Settings {
     pub features: FeatureChoices,
     pub active_mode_features: Option<FeatureChoices>,
     pub taskbar_auto_hide_before_activation: Option<bool>,
+    pub desktop_before_activation: Option<DesktopLook>,
     pub desktop_resolution: Option<Resolution>,
     pub gaming_resolution: Option<Resolution>,
     pub gaming_output_device_id: Option<String>,
@@ -168,6 +192,7 @@ impl Default for Settings {
             features: FeatureChoices::default(),
             active_mode_features: None,
             taskbar_auto_hide_before_activation: None,
+            desktop_before_activation: None,
             desktop_resolution: None,
             gaming_resolution: None,
             gaming_output_device_id: None,
@@ -211,6 +236,7 @@ pub struct DurableModeState {
     pub active: bool,
     pub active_mode_features: Option<FeatureChoices>,
     pub taskbar_auto_hide_before_activation: Option<bool>,
+    pub desktop_before_activation: Option<DesktopLook>,
     pub output_before_activation: Option<OutputSnapshot>,
     pub primary_before_activation: Option<String>,
     pub pending_resolution: Option<PendingResolution>,
@@ -226,6 +252,7 @@ impl Default for DurableModeState {
             active: false,
             active_mode_features: None,
             taskbar_auto_hide_before_activation: None,
+            desktop_before_activation: None,
             output_before_activation: None,
             primary_before_activation: None,
             pending_resolution: None,
@@ -242,6 +269,7 @@ impl DurableModeState {
             active: settings.gaming_mode_active,
             active_mode_features: settings.active_mode_features.clone(),
             taskbar_auto_hide_before_activation: settings.taskbar_auto_hide_before_activation,
+            desktop_before_activation: settings.desktop_before_activation,
             output_before_activation: settings.output_before_activation.clone(),
             primary_before_activation: settings.primary_before_activation.clone(),
             pending_resolution: settings.pending_resolution,
@@ -254,6 +282,7 @@ impl DurableModeState {
         settings.gaming_mode_active = self.active;
         settings.active_mode_features = self.active_mode_features.clone();
         settings.taskbar_auto_hide_before_activation = self.taskbar_auto_hide_before_activation;
+        settings.desktop_before_activation = self.desktop_before_activation;
         settings.output_before_activation = self.output_before_activation.clone();
         settings.primary_before_activation = self.primary_before_activation.clone();
         settings.pending_resolution = self.pending_resolution;
@@ -674,6 +703,32 @@ mod tests {
                 "{text:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_desktop_look_survives_a_crash_and_old_files_restore_as_before() {
+        let look = DesktopLook {
+            icons_visible: Some(false),
+            wallpaper_enabled: Some(false),
+            background_color: Some(0x0030_2010),
+        };
+        let settings = Settings {
+            gaming_mode_active: true,
+            desktop_before_activation: Some(look),
+            ..Settings::default()
+        };
+        let text = encode_mode_state(&DurableModeState::from_settings(&settings)).unwrap();
+        let (state, _) = decode_mode_state(&text).unwrap();
+        assert_eq!(state.desktop_before_activation, Some(look));
+        assert!(!look.icons_to_restore());
+        assert!(!look.wallpaper_to_restore());
+
+        // Written before this field existed: icons shown, picture enabled.
+        let (old, _) = decode_mode_state("(version:2,active:true)").unwrap();
+        let old = old.desktop_before_activation.unwrap_or_default();
+        assert!(old.icons_to_restore());
+        assert!(old.wallpaper_to_restore());
+        assert_eq!(old.background_color, None);
     }
 
     #[test]

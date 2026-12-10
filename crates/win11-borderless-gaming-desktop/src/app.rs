@@ -11,7 +11,10 @@ use windows::{
                 ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA, DesktopWallpaper,
                 IDesktopWallpaper, SHAppBarMessage,
             },
-            WindowsAndMessaging::{FindWindowExW, FindWindowW, SW_HIDE, SW_SHOW, ShowWindow},
+            WindowsAndMessaging::{
+                FindWindowExW, FindWindowW, IsWindowVisible, SPI_GETDESKWALLPAPER, SW_HIDE,
+                SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ShowWindow, SystemParametersInfoW,
+            },
         },
     },
     core::{Error, Result, w},
@@ -24,6 +27,8 @@ pub struct ToggleOptions {
     pub desktop_icons: bool,
     pub desktop_background: bool,
 }
+
+pub use bgd_logic::settings::DesktopLook;
 
 /// The result of applying the selected actions for one mode transition.
 #[derive(Debug, Default)]
@@ -82,9 +87,53 @@ fn find_desktop_def_view() -> Result<HWND> {
     ))
 }
 
-fn set_desktop_icons_visible(visible: bool) -> Result<()> {
+fn desktop_list_view() -> Result<HWND> {
     let def_view = find_desktop_def_view()?;
-    let list_view = unsafe { FindWindowExW(Some(def_view), None, w!("SysListView32"), None) }?;
+    unsafe { FindWindowExW(Some(def_view), None, w!("SysListView32"), None) }
+}
+
+fn desktop_icons_visible() -> Option<bool> {
+    let list_view = desktop_list_view().ok()?;
+    Some(unsafe { IsWindowVisible(list_view) }.as_bool())
+}
+
+/// Whether a picture or slideshow is on the desktop; an empty path means a solid colour.
+fn wallpaper_enabled() -> Option<bool> {
+    let mut path = [0_u16; 260];
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETDESKWALLPAPER,
+            path.len() as u32,
+            Some(path.as_mut_ptr().cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .ok()?;
+    Some(path[0] != 0)
+}
+
+fn background_color() -> Option<u32> {
+    let _apartment = ComApartment::initialize().ok()?;
+    let wallpaper: IDesktopWallpaper =
+        unsafe { CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL) }.ok()?;
+    unsafe { wallpaper.GetBackgroundColor() }
+        .ok()
+        .map(|color| color.0)
+}
+
+/// Reads the parts of the desktop the selected actions will change, so leaving
+/// Gaming Mode can put back exactly that. A part Windows will not report stays
+/// `None` and is restored the default way.
+pub fn desktop_look(options: ToggleOptions) -> DesktopLook {
+    DesktopLook {
+        icons_visible: options.desktop_icons.then(desktop_icons_visible).flatten(),
+        wallpaper_enabled: options.desktop_background.then(wallpaper_enabled).flatten(),
+        background_color: options.desktop_background.then(background_color).flatten(),
+    }
+}
+
+fn set_desktop_icons_visible(visible: bool) -> Result<()> {
+    let list_view = desktop_list_view()?;
 
     // ShowWindow returns the previous visibility, not an error indicator.
     let _ = unsafe { ShowWindow(list_view, if visible { SW_SHOW } else { SW_HIDE }) };
@@ -106,6 +155,17 @@ fn apply_solid_background(enable_black_background: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Puts the background colour back, then the picture only if there was one.
+fn restore_background(look: DesktopLook) -> Result<()> {
+    let _apartment = ComApartment::initialize()?;
+    let wallpaper: IDesktopWallpaper =
+        unsafe { CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL) }?;
+    if let Some(color) = look.background_color {
+        unsafe { wallpaper.SetBackgroundColor(COLORREF(color)) }?;
+    }
+    unsafe { wallpaper.Enable(look.wallpaper_to_restore()) }
 }
 
 /// Returns whether Windows' primary taskbar currently has auto-hide enabled.
@@ -165,17 +225,21 @@ pub fn activate(options: ToggleOptions) -> ActionReport {
 ///
 /// Taskbar restoration intentionally runs last. Any reported error should keep the
 /// GUI-owned mode active so the same restoration can be retried.
-pub fn restore(options: ToggleOptions, original_taskbar_auto_hide: Option<bool>) -> ActionReport {
+pub fn restore(
+    options: ToggleOptions,
+    original_taskbar_auto_hide: Option<bool>,
+    original_look: DesktopLook,
+) -> ActionReport {
     let mut errors = Vec::new();
 
     if options.desktop_icons
-        && let Err(error) = set_desktop_icons_visible(true)
+        && let Err(error) = set_desktop_icons_visible(original_look.icons_to_restore())
     {
         errors.push(format!("Desktop icons: {error}"));
     }
 
     if options.desktop_background
-        && let Err(error) = apply_solid_background(false)
+        && let Err(error) = restore_background(original_look)
     {
         errors.push(format!("Desktop background: {error}"));
     }

@@ -1177,6 +1177,10 @@ impl GuiApp {
             self.settings.taskbar_auto_hide_before_activation = choices
                 .taskbar_auto_hide
                 .then(app::taskbar_auto_hide_enabled);
+            // Saved with the recovery record, so a crash still restores the
+            // user's own icons and background rather than forcing them on.
+            self.settings.desktop_before_activation =
+                Some(app::desktop_look(choices.toggle_options()));
             self.settings.pending_resolution = pending_resolution_for_mode(
                 true,
                 choices.changes_driver_resolution(),
@@ -1189,6 +1193,7 @@ impl GuiApp {
                 self.settings.gaming_mode_active = false;
                 self.settings.active_mode_features = None;
                 self.settings.taskbar_auto_hide_before_activation = None;
+                self.settings.desktop_before_activation = None;
                 self.settings.pending_resolution = previous_pending_resolution;
                 self.settings.driver_restore = previous_driver_restore;
                 self.settings.output_before_activation = previous_output_snapshot;
@@ -1206,6 +1211,7 @@ impl GuiApp {
             app::restore(
                 choices.toggle_options(),
                 self.settings.taskbar_auto_hide_before_activation,
+                self.settings.desktop_before_activation.unwrap_or_default(),
             )
         } else {
             app::activate(choices.toggle_options())
@@ -1284,6 +1290,7 @@ impl GuiApp {
         } else {
             if was_enabled {
                 let original_taskbar_auto_hide = self.settings.taskbar_auto_hide_before_activation;
+                let original_look = self.settings.desktop_before_activation.take();
                 let previous_pending_resolution = self.settings.pending_resolution;
                 let original_output_snapshot = self.settings.output_before_activation.clone();
                 let original_primary = self.settings.primary_before_activation.take();
@@ -1307,6 +1314,7 @@ impl GuiApp {
                     self.settings.gaming_mode_active = true;
                     self.settings.active_mode_features = Some(choices.clone());
                     self.settings.taskbar_auto_hide_before_activation = original_taskbar_auto_hide;
+                    self.settings.desktop_before_activation = original_look;
                     self.settings.pending_resolution = previous_pending_resolution;
                     self.settings.output_before_activation = original_output_snapshot;
                     self.settings.primary_before_activation = original_primary;
