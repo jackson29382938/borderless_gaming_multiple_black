@@ -3365,16 +3365,14 @@ impl GuiApp {
         if hotkey_response.lost_focus() {
             self.apply_hotkey_draft();
         }
-        let enters = accent_checkbox(
+        // No re-registration here: the next frame's sync takes the hotkey when it
+        // becomes wanted and releases it when it no longer is. Dropping a held one
+        // only to take it straight back risked a false "in use" message.
+        accent_checkbox(
             ui,
             &mut self.settings.hotkey_enters_gaming,
             "The hotkey also starts Gaming Mode with the selected game",
         );
-        if enters.changed() {
-            // Re-registered (or released) by the next frame's sync.
-            self.exit_hotkey = None;
-            self.exit_hotkey_tried = false;
-        }
 
         let previous_transparency = self.settings.window_transparency;
         let transparency_response =

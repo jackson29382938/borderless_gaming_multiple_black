@@ -1,7 +1,10 @@
 //! A global hotkey that leaves Gaming Mode while a game has the whole screen.
 //! The combination is the user's choice (`bgd_logic::hotkey`); Ctrl+Alt+G by default.
 
-use std::{sync::mpsc, thread};
+use std::{
+    sync::mpsc,
+    thread::{self, JoinHandle},
+};
 
 use windows::Win32::{
     Foundation::{LPARAM, WPARAM},
@@ -21,9 +24,11 @@ pub use bgd_logic::hotkey::Hotkey;
 
 const ID: i32 = 1;
 
-/// Holds the hotkey until dropped.
+/// Holds the hotkey until dropped. Dropping waits until Windows has released
+/// it, so the same combination can be registered again straight away.
 pub struct ExitHotkey {
     thread_id: u32,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl ExitHotkey {
@@ -31,7 +36,7 @@ impl ExitHotkey {
     /// `None` when another app already owns the combination.
     pub fn register(hotkey: Hotkey, on_press: impl Fn() + Send + 'static) -> Option<Self> {
         let (ready, registered) = mpsc::channel();
-        thread::spawn(move || {
+        let thread = thread::spawn(move || {
             // Creates this thread's message queue so a quit posted early is not lost.
             let mut message = MSG::default();
             let _ = unsafe { PeekMessageW(&mut message, None, WM_USER, WM_USER, PM_NOREMOVE) };
@@ -56,17 +61,25 @@ impl ExitHotkey {
             }
             let _ = unsafe { UnregisterHotKey(None, ID) };
         });
-        registered
-            .recv()
-            .ok()
-            .flatten()
-            .map(|thread_id| Self { thread_id })
+        registered.recv().ok().flatten().map(|thread_id| Self {
+            thread_id,
+            thread: Some(thread),
+        })
     }
 }
 
 impl Drop for ExitHotkey {
     fn drop(&mut self) {
-        let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        let posted =
+            unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_ok();
+        // The thread unregisters on its way out; without waiting, registering
+        // the same keys again (a settings change in Gaming Mode) could fail as
+        // "in use". It only runs a send and a repaint request per press, so the
+        // wait is the time to leave GetMessageW. If the quit could not be posted,
+        // the thread is left to end with the process rather than hang here.
+        if posted && let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -80,6 +93,18 @@ mod tests {
         let hotkey = bgd_logic::hotkey::default_restore_hotkey();
         if let Some(_held) = ExitHotkey::register(hotkey, || {}) {
             assert!(ExitHotkey::register(hotkey, || {}).is_none());
+        }
+    }
+
+    #[test]
+    fn a_released_combination_can_be_taken_again_at_once() {
+        let hotkey = bgd_logic::hotkey::parse_hotkey("Ctrl+Alt+Shift+F23").unwrap();
+        for _ in 0..20 {
+            let Some(held) = ExitHotkey::register(hotkey, || {}) else {
+                return; // owned by another app on this machine
+            };
+            drop(held);
+            assert!(ExitHotkey::register(hotkey, || {}).is_some());
         }
     }
 }
