@@ -282,24 +282,25 @@ impl Session {
 
 /// Toolhelp lists at least this process when the snapshot is readable.
 fn verified_process_list(processes: Vec<(u32, u32, String)>) -> Option<Vec<(u32, u32, String)>> {
-    (!processes.is_empty()).then_some(processes)
+    bgd_logic::snapshot_if_listed(processes)
+}
+
+impl bgd_logic::Stamped for ProcessIdentity {
+    fn created(&self) -> u64 {
+        self.created
+    }
 }
 
 fn expand_children(
     family: &mut HashMap<u32, ProcessIdentity>,
     processes: &[(u32, u32, String)],
-    identify: impl Fn(u32) -> Option<ProcessIdentity>,
+    identify: impl FnMut(u32) -> Option<ProcessIdentity>,
 ) {
-    while processes.iter().any(|&(pid, parent, _)| {
-        !family.contains_key(&pid)
-            && family.get(&parent).copied().is_some_and(|parent| {
-                identify(pid).is_some_and(|child| {
-                    // Same clock tick still counts: Windows creation times are coarse.
-                    // A reused pid is older than the new parent, so it stays out.
-                    child.created >= parent.created && family.insert(pid, child).is_none()
-                })
-            })
-    }) {}
+    let edges: Vec<(u32, u32)> = processes
+        .iter()
+        .map(|&(pid, parent, _)| (pid, parent))
+        .collect();
+    bgd_logic::expand_children(family, &edges, identify);
 }
 
 pub(crate) fn kept_families(keep: &[String]) -> HashSet<ProcessIdentity> {
@@ -394,6 +395,7 @@ impl Undo {
 
     pub fn apply(self) {
         stop_guarding();
+        clear_saved_frame();
         if !unsafe { IsWindow(Some(self.hwnd)) }.as_bool() {
             return;
         }
@@ -412,6 +414,83 @@ impl Undo {
             let _ = SetWindowPlacement(self.hwnd, &self.placement);
         }
     }
+
+    /// Writes the frame so a crash or a later Desktop Mode can still restore it.
+    pub(crate) fn persist(&self, identity: ProcessIdentity) {
+        let frame = bgd_logic::WindowFrame {
+            pid: identity.pid,
+            created: identity.created,
+            style: self.style as i64,
+            ex_style: self.ex_style as i64,
+            show_cmd: self.placement.showCmd,
+            flags: self.placement.flags.0,
+            min_x: self.placement.ptMinPosition.x,
+            min_y: self.placement.ptMinPosition.y,
+            max_x: self.placement.ptMaxPosition.x,
+            max_y: self.placement.ptMaxPosition.y,
+            left: self.placement.rcNormalPosition.left,
+            top: self.placement.rcNormalPosition.top,
+            right: self.placement.rcNormalPosition.right,
+            bottom: self.placement.rcNormalPosition.bottom,
+        };
+        let Some(path) = crate::gui::recovery_file(FRAME_FILE) else {
+            return;
+        };
+        let _ = crate::gui::write_recovery(&path, &bgd_logic::format_frame(&frame));
+    }
+}
+
+const FRAME_FILE: &str = "window-frame.txt";
+
+fn clear_saved_frame() {
+    if let Some(path) = crate::gui::recovery_file(FRAME_FILE) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// The frame written before a crash, if that process still has a window.
+pub(crate) fn load_saved_frame() -> Option<Undo> {
+    let path = crate::gui::recovery_file(FRAME_FILE)?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    let frame = bgd_logic::parse_frame(&text)?;
+    let identity = ProcessIdentity {
+        pid: frame.pid,
+        created: frame.created,
+    };
+    if ProcessIdentity::read(frame.pid) != Some(identity) {
+        clear_saved_frame();
+        return None;
+    }
+    let hwnd = top_level_windows()
+        .into_iter()
+        .find(|window| window.pid == frame.pid)
+        .map(|window| window.hwnd)?;
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        flags: windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT_FLAGS(frame.flags),
+        showCmd: frame.show_cmd,
+        ..Default::default()
+    };
+    placement.ptMinPosition = windows::Win32::Foundation::POINT {
+        x: frame.min_x,
+        y: frame.min_y,
+    };
+    placement.ptMaxPosition = windows::Win32::Foundation::POINT {
+        x: frame.max_x,
+        y: frame.max_y,
+    };
+    placement.rcNormalPosition = RECT {
+        left: frame.left,
+        top: frame.top,
+        right: frame.right,
+        bottom: frame.bottom,
+    };
+    Some(Undo {
+        hwnd,
+        style: frame.style as isize,
+        ex_style: frame.ex_style as isize,
+        placement,
+    })
 }
 
 fn placement(hwnd: HWND) -> WINDOWPLACEMENT {
@@ -775,61 +854,21 @@ struct Candidate {
     busy: f64,
 }
 
-impl Candidate {
-    fn mean(&self) -> f64 {
-        self.busy / f64::from(self.polls.max(1))
-    }
-}
-
-/// Readings before a program's activity can be compared with another's.
-const MEASURED: u32 = 5;
-/// Readings a lone window needs: its game may still be loading, or it may be an
-/// add-on that opened first.
-const LONE: u32 = 20;
-/// Readings after which the busiest program is taken even if nothing stands out.
-const GIVE_UP: u32 = 45;
-/// Activity below this is a program doing nothing.
-const IDLE: f64 = 5.0;
-/// How many times busier than every other program the game must be.
-const MARGIN: f64 = 2.0;
-
 /// The game among the programs that have a window now: the one we already expect,
 /// else the one that clearly works hardest (a game keeps the processor and the
 /// graphics card busy; an add-on, a launcher's window or a splash screen does not).
 /// `None` means keep watching.
 fn choose(candidates: &[Candidate], expected: &[PathBuf]) -> Option<usize> {
-    // An expected exe is taken once its window has stayed up for two polls.
-    if let Some(known) = candidates.iter().position(|candidate| {
-        candidate.polls >= 1 && expected.iter().any(|exe| same_path(exe, &candidate.exe))
-    }) {
-        return Some(known);
-    }
-    let best = (0..candidates.len()).max_by(|&a, &b| {
-        let (a, b) = (&candidates[a], &candidates[b]);
-        a.mean().total_cmp(&b.mean()).then(a.area.cmp(&b.area))
-    })?;
-    let lead = &candidates[best];
-    if lead.polls >= GIVE_UP {
-        return Some(best);
-    }
-    // A newcomer is not measured yet; deciding now would favour whoever opened first.
-    if candidates
+    let busy = candidates
         .iter()
-        .any(|candidate| candidate.polls < MEASURED)
-    {
-        return None;
-    }
-    let rival = (0..candidates.len())
-        .filter(|&index| index != best)
-        .map(|index| candidates[index].mean())
-        .fold(0.0, f64::max);
-    let patience = if candidates.len() == 1 {
-        LONE
-    } else {
-        MEASURED
-    };
-    let clear = lead.mean() >= IDLE && lead.mean() >= MARGIN * rival;
-    (clear && lead.polls >= patience).then_some(best)
+        .map(|candidate| bgd_logic::BusyWindow {
+            polls: candidate.polls,
+            busy: candidate.busy,
+            area: candidate.area,
+            expected: expected.iter().any(|exe| same_path(exe, &candidate.exe)),
+        })
+        .collect::<Vec<_>>();
+    bgd_logic::choose_busy(&busy)
 }
 
 /// Rates the programs that open windows after a shortcut ran.
@@ -957,7 +996,7 @@ fn run_shortcut(
     }
     // ponytail: the game is the new program that works hardest (processor plus
     // graphics card) among those with a window, so an add-on that sits idle loses;
-    // a lone add-on that stays busy for `LONE` seconds before the game's window
+    // a lone add-on that stays busy for about 20 seconds before the game's window
     // opens would win, and "Forget" in the profile clears a wrong memory.
     let mut watcher = Watcher::new(launched);
     let deadline = Instant::now() + SHORTCUT_TIMEOUT;

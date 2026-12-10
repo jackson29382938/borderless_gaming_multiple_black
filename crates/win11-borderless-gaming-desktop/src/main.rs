@@ -9,6 +9,7 @@ mod display;
 mod game;
 mod gui;
 mod hotkey;
+mod journal;
 mod layout;
 mod perf;
 mod sound;
@@ -81,6 +82,7 @@ fn install_crash_recovery() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         previous(info);
+        journal::error(&format!("panic: {info}"));
         let _ = boost::resume_all();
         let _ = perf::release();
         area::restore_recorded();

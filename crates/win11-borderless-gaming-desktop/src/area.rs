@@ -452,7 +452,10 @@ fn taskbar_on(monitor: RECT) -> Option<(HWND, RECT)> {
             let mut rect = RECT::default();
             // SAFETY: the pointer refers to a local that outlives the call.
             unsafe { GetWindowRect(window, &mut rect) }.ok()?;
-            let (x, y) = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+            let (x, y) = (
+                bgd_logic::midpoint(rect.left, rect.right),
+                bgd_logic::midpoint(rect.top, rect.bottom),
+            );
             let inside = (monitor.left..monitor.right).contains(&x)
                 && (monitor.top..monitor.bottom).contains(&y);
             inside.then_some((window, rect))
@@ -478,29 +481,31 @@ fn move_to(window: HWND, rect: RECT) {
 /// Where a taskbar that sits flush against an edge of `monitor` goes so it sits
 /// against the same edge of `area`, and the work area left once it is there.
 /// `None` when the taskbar floats free of the monitor's edges.
-fn dock_in_area(taskbar: RECT, monitor: RECT, area: RECT) -> Option<(RECT, RECT)> {
-    let (width, height) = (taskbar.right - taskbar.left, taskbar.bottom - taskbar.top);
-    let (mut docked, mut work) = (area, area);
-    if width >= height {
-        if taskbar.bottom == monitor.bottom {
-            docked.top = area.bottom - height;
-            work.bottom = docked.top;
-        } else if taskbar.top == monitor.top {
-            docked.bottom = area.top + height;
-            work.top = docked.bottom;
-        } else {
-            return None;
-        }
-    } else if taskbar.left == monitor.left {
-        docked.right = area.left + width;
-        work.left = docked.right;
-    } else if taskbar.right == monitor.right {
-        docked.left = area.right - width;
-        work.right = docked.left;
-    } else {
-        return None;
+fn as_logic_rect(rect: RECT) -> bgd_logic::Rect {
+    bgd_logic::Rect {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
     }
-    Some((docked, work))
+}
+
+fn from_logic_rect(rect: bgd_logic::Rect) -> RECT {
+    RECT {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    }
+}
+
+fn dock_in_area(taskbar: RECT, monitor: RECT, area: RECT) -> Option<(RECT, RECT)> {
+    bgd_logic::dock_in_area(
+        as_logic_rect(taskbar),
+        as_logic_rect(monitor),
+        as_logic_rect(area),
+    )
+    .map(|(docked, work)| (from_logic_rect(docked), from_logic_rect(work)))
 }
 
 fn moved_taskbars() -> std::sync::MutexGuard<'static, Vec<RECT>> {
@@ -568,7 +573,7 @@ fn restore_recorded_taskbars() {
 /// Keep the record when the taskbar still belongs on a monitor edge but its
 /// window is not there yet. A record that no longer fits an edge is dropped.
 fn taskbar_record_survives(fits_edge: bool, window_found: bool) -> bool {
-    fits_edge && !window_found
+    bgd_logic::taskbar_record_survives(fits_edge, window_found)
 }
 
 /// The work area of the monitor that holds `area`.

@@ -53,6 +53,7 @@ const CURRENT_SETTINGS_VERSION: u8 = 2;
 const CURRENT_MODE_STATE_VERSION: u8 = 2;
 const MODE_STATE_FILE_NAME: &str = "mode-state.ron";
 const MODE_STATE_TEMP_FILE_NAME: &str = "mode-state.tmp";
+const SWITCHING_FILE: &str = "switching.txt";
 const EFRAME_WINDOW_STORAGE_KEY: &str = "window";
 const EFRAME_MEMORY_STORAGE_KEY: &str = "egui";
 const MODE_BUTTON_CLICK_ANIMATION_SECONDS: f64 = 0.16;
@@ -437,6 +438,41 @@ fn migrate_durable_mode_state(state: &mut DurableModeState) -> Result<bool, Stri
 }
 
 /// A small crash-recovery file next to the mode state; its directory is created.
+/// Present from the start of a mode switch until it returns. A crash skips
+/// the destructor, so the next start can finish restoring the desktop.
+struct SwitchMark(Option<PathBuf>);
+
+impl SwitchMark {
+    fn arm() -> Self {
+        let path = recovery_file(SWITCHING_FILE);
+        if let Some(path) = &path {
+            let _ = fs::write(path, "1\n");
+        }
+        Self(path)
+    }
+}
+
+impl Drop for SwitchMark {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn switch_marker_present() -> bool {
+    recovery_file(SWITCHING_FILE).is_some_and(|path| path.is_file())
+}
+
+fn clear_switch_marker() {
+    if let Some(path) = recovery_file(SWITCHING_FILE) {
+        let _ = fs::remove_file(path);
+    }
+}
+
 pub(crate) fn recovery_file(name: &str) -> Option<PathBuf> {
     let directory = eframe::storage_dir(APP_ID)?;
     fs::create_dir_all(&directory).ok()?;
@@ -474,12 +510,18 @@ fn load_durable_mode_state_at(path: &Path) -> Result<Option<(DurableModeState, b
             ));
         }
     };
-    let mut state: DurableModeState = ron::from_str(&serialized).map_err(|error| {
-        format!(
-            "Could not decode the saved mode state {}: {error}",
-            path.display()
-        )
-    })?;
+    let mut state: DurableModeState = match ron::from_str(&serialized) {
+        Ok(state) => state,
+        Err(error) => {
+            let bad = bgd_logic::quarantine_path(path);
+            let _ = fs::rename(path, &bad);
+            return Err(format!(
+                "Could not decode the saved mode state {} (kept as {}): {error}",
+                path.display(),
+                bad.display()
+            ));
+        }
+    };
     let needs_persist = migrate_durable_mode_state(&mut state)?;
     Ok(Some((state, needs_persist)))
 }
@@ -920,8 +962,7 @@ fn resolve_monitor<'a>(
     monitors: &'a [display::Monitor],
     id: Option<&str>,
 ) -> Option<&'a display::Monitor> {
-    id.and_then(|id| monitors.iter().find(|monitor| monitor.id == id))
-        .or(monitors.first())
+    bgd_logic::pick_by_id(monitors, id, |monitor| monitor.id.as_str())
 }
 
 fn resolution_is_allowed(resolution: Resolution, native: Option<Resolution>) -> bool {
@@ -1050,6 +1091,10 @@ struct GuiApp {
     quit_sender: mpsc::Sender<Result<boost::QuitReport, String>>,
     quit_reports: Receiver<Result<boost::QuitReport, String>>,
     quit_running: bool,
+    /// A watched game quit while a switch was already on screen.
+    deferred_game_exit: Option<u32>,
+    /// The previous process died mid-switch. Finish Desktop Mode on the first frame.
+    restore_after_crash: bool,
 }
 
 impl GuiApp {
@@ -1174,6 +1219,28 @@ impl GuiApp {
         let (quit_sender, quit_reports) = mpsc::channel();
         let (shortcut_sender, shortcut_events) = mpsc::channel();
 
+        let saved_frame = game::load_saved_frame();
+        let game_undo = if gaming_mode {
+            saved_frame
+        } else {
+            if let Some(undo) = saved_frame {
+                undo.apply();
+            }
+            None
+        };
+        let restore_after_crash =
+            bgd_logic::should_finish_desktop_restore(switch_marker_present(), gaming_mode);
+        if switch_marker_present() && !gaming_mode {
+            clear_switch_marker();
+            errors.push("A mode switch stopped before Windows was changed.".to_owned());
+        }
+        if restore_after_crash {
+            let message =
+                "The last mode switch was interrupted. Restoring Desktop Mode.".to_owned();
+            crate::journal::error(&message);
+            errors.push(message);
+        }
+
         let mut app = Self {
             settings,
             native_window,
@@ -1217,7 +1284,7 @@ impl GuiApp {
             missing_game_polls: 0,
             tuned_games: HashSet::new(),
             last_ac_status: None,
-            game_undo: None,
+            game_undo,
             exit_hotkey: None,
             exit_hotkey_tried: false,
             exit_press_sender,
@@ -1231,6 +1298,8 @@ impl GuiApp {
             quit_sender,
             quit_reports,
             quit_running: false,
+            deferred_game_exit: None,
+            restore_after_crash,
         };
         app.refresh_resolution_tool();
         app.draft_native();
@@ -1269,6 +1338,7 @@ impl GuiApp {
     }
 
     fn toggle_mode(&mut self, context: &egui::Context, frame: &mut eframe::Frame) {
+        let _switch_mark = SwitchMark::arm();
         self.errors.clear();
         self.apps_note.clear();
         self.pending_resolution = None;
@@ -1967,6 +2037,9 @@ impl GuiApp {
         // Keep the undo even when the process cannot be watched, so Desktop Mode
         // can still put the frame back. Dropping it here leaves the window borderless.
         self.game_undo = started.undo;
+        if let (Some(undo), Some(root)) = (&self.game_undo, started.root) {
+            undo.persist(root);
+        }
     }
 
     /// Holds the exit hotkey exactly while Gaming Mode is on; a combination another
@@ -2102,7 +2175,7 @@ impl GuiApp {
         self.manual_game = None;
         self.cleanup_prompt = None;
         game::stop_guarding();
-        if let Some(undo) = self.game_undo.take() {
+        if let Some(undo) = self.game_undo.take().or_else(game::load_saved_frame) {
             undo.apply();
         }
     }
@@ -3502,6 +3575,17 @@ impl eframe::App for GuiApp {
     fn logic(&mut self, context: &egui::Context, frame: &mut eframe::Frame) {
         self.reapply_window_transparency_after_show(context, frame);
 
+        if self.restore_after_crash {
+            self.restore_after_crash = false;
+            if self.settings.gaming_mode_active {
+                self.toggle_mode(context, frame);
+                if !self.settings.gaming_mode_active {
+                    self.apps_note =
+                        "Restored Desktop Mode after an interrupted switch.".to_owned();
+                }
+            }
+        }
+
         let now = context.input(|input| input.time);
 
         while let Ok(command) = self.tray_commands.try_recv() {
@@ -3566,12 +3650,17 @@ impl eframe::App for GuiApp {
         }
 
         // Quitting the followed game ends Gaming Mode on its own.
-        while !self.quit_running
-            && let Ok(pid) = self.game_exits.try_recv()
-        {
-            if self.watched_pid == Some(pid) {
-                self.watched_pid = None;
-                if self.settings.gaming_mode_active {
+        while let Ok(pid) = self.game_exits.try_recv() {
+            match bgd_logic::game_exit_action(
+                self.settings.gaming_mode_active,
+                self.mode_transition.is_some() || self.quit_running,
+                self.watched_pid,
+                pid,
+            ) {
+                bgd_logic::ExitAction::Ignore => {}
+                bgd_logic::ExitAction::Defer => self.deferred_game_exit = Some(pid),
+                bgd_logic::ExitAction::StartRestore => {
+                    self.watched_pid = None;
                     self.request_mode_toggle(context, now);
                 }
             }
@@ -3614,19 +3703,34 @@ impl eframe::App for GuiApp {
         let mut gaming_mode = self.settings.gaming_mode_active;
 
         if let Some(transition) = self.mode_transition {
-            match (gaming_mode, transition) {
-                (false, ModeTransitionState::EnterPressed(clicked_at))
-                    if mode_button_click_animation_finished(clicked_at, now) =>
-                {
+            let phase = match transition {
+                ModeTransitionState::EnterPressed(at) => bgd_logic::SwitchPhase::EnterPressed(at),
+                ModeTransitionState::ApplyingGaming(at) => {
+                    bgd_logic::SwitchPhase::ApplyingGaming(at)
+                }
+                ModeTransitionState::RestorePressed(at) => {
+                    bgd_logic::SwitchPhase::RestorePressed(at)
+                }
+                ModeTransitionState::ApplyingDesktop(at) => {
+                    bgd_logic::SwitchPhase::ApplyingDesktop(at)
+                }
+            };
+            match bgd_logic::switch_step(
+                gaming_mode,
+                phase,
+                now,
+                MODE_BUTTON_CLICK_ANIMATION_SECONDS,
+            ) {
+                bgd_logic::SwitchStep::RepaintSoon => {
+                    context.request_repaint_after(Duration::from_millis(16));
+                }
+                bgd_logic::SwitchStep::ShowActivating(clicked_at) => {
                     // Render "Activating..." before running the synchronous
                     // Windows actions on the following frame.
                     self.mode_transition = Some(ModeTransitionState::ApplyingGaming(clicked_at));
                     context.request_repaint();
                 }
-                (false, ModeTransitionState::EnterPressed(_)) => {
-                    context.request_repaint_after(Duration::from_millis(16));
-                }
-                (false, ModeTransitionState::ApplyingGaming(_)) => {
+                bgd_logic::SwitchStep::ApplyGaming => {
                     self.clear_mode_transition();
                     self.toggle_mode(context, frame);
                     gaming_mode = self.settings.gaming_mode_active;
@@ -3634,24 +3738,34 @@ impl eframe::App for GuiApp {
                         self.launch_selected_game(context);
                     }
                 }
-                (true, ModeTransitionState::RestorePressed(clicked_at))
-                    if mode_button_click_animation_finished(clicked_at, now) =>
-                {
+                bgd_logic::SwitchStep::ShowRestoring(clicked_at) => {
                     // As with activation, render "Restoring..." before the
                     // synchronous restore work begins on the following frame.
                     self.mode_transition = Some(ModeTransitionState::ApplyingDesktop(clicked_at));
                     context.request_repaint();
                 }
-                (true, ModeTransitionState::RestorePressed(_)) => {
-                    context.request_repaint_after(Duration::from_millis(16));
-                }
-                (true, ModeTransitionState::ApplyingDesktop(_)) => {
+                bgd_logic::SwitchStep::ApplyDesktop => {
                     self.clear_mode_transition();
                     self.toggle_mode(context, frame);
                     gaming_mode = self.settings.gaming_mode_active;
                 }
-                // A stale transition no longer matches the persisted mode.
-                _ => self.clear_mode_transition(),
+                bgd_logic::SwitchStep::Drop => self.clear_mode_transition(),
+            }
+        }
+
+        if let Some(pid) = self.deferred_game_exit.take() {
+            match bgd_logic::game_exit_action(
+                gaming_mode,
+                self.mode_transition.is_some() || self.quit_running,
+                self.watched_pid,
+                pid,
+            ) {
+                bgd_logic::ExitAction::StartRestore => {
+                    self.watched_pid = None;
+                    self.request_mode_toggle(context, now);
+                }
+                bgd_logic::ExitAction::Defer => self.deferred_game_exit = Some(pid),
+                bgd_logic::ExitAction::Ignore => {}
             }
         }
 
@@ -3804,6 +3918,7 @@ fn native_window_handle(window: &impl raw_window_handle::HasWindowHandle) -> Opt
 
 fn push_unique_error(errors: &mut Vec<String>, error: String) {
     if !errors.contains(&error) {
+        crate::journal::error(&error);
         errors.push(error);
     }
 }
@@ -4824,10 +4939,6 @@ fn window_version_label(context: &egui::Context) {
         });
 }
 
-fn mode_button_click_animation_finished(clicked_at: f64, now: f64) -> bool {
-    now - clicked_at >= MODE_BUTTON_CLICK_ANIMATION_SECONDS
-}
-
 fn activating_tray_icon_state(elapsed: f64) -> TrayIconState {
     let phase = (elapsed.max(0.0) / TRAY_BLINK_HALF_PERIOD_SECONDS).floor() as u64;
     if phase.is_multiple_of(2) {
@@ -5149,9 +5260,16 @@ mod tests {
     #[test]
     fn mode_transition_waits_for_the_button_click_animation() {
         let clicked_at = 10.0;
+        let phase = bgd_logic::SwitchPhase::EnterPressed(clicked_at);
 
-        assert!(!mode_button_click_animation_finished(clicked_at, 10.159));
-        assert!(mode_button_click_animation_finished(clicked_at, 10.160));
+        assert_eq!(
+            bgd_logic::switch_step(false, phase, 10.159, MODE_BUTTON_CLICK_ANIMATION_SECONDS),
+            bgd_logic::SwitchStep::RepaintSoon
+        );
+        assert_eq!(
+            bgd_logic::switch_step(false, phase, 10.160, MODE_BUTTON_CLICK_ANIMATION_SECONDS),
+            bgd_logic::SwitchStep::ShowActivating(clicked_at)
+        );
         assert_eq!(
             MODE_BUTTON_CLICK_ANIMATION_SECONDS,
             crate::sound::WARM_UP_MILLISECONDS as f64 / 1_000.0

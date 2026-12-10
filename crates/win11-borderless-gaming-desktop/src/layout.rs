@@ -125,7 +125,10 @@ fn is_desktop(hwnd: HWND) -> bool {
 }
 
 fn is_on(bounds: Bounds, rect: RECT) -> bool {
-    let (x, y) = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+    let (x, y) = (
+        bgd_logic::midpoint(rect.left, rect.right),
+        bgd_logic::midpoint(rect.top, rect.bottom),
+    );
     (bounds.x..bounds.x + bounds.width as i32).contains(&x)
         && (bounds.y..bounds.y + bounds.height as i32).contains(&y)
 }

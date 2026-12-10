@@ -1,0 +1,9 @@
+[package]
+name = "bgd-logic"
+edition = "2024"
+version = "0.1.0"
+publish = false
+description = "Windows-free decisions for Borderless Gaming Desktop."
+license = "GPL-3.0-or-later"
+
+[dependencies]

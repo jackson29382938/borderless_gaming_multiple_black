@@ -308,6 +308,9 @@ On Windows the files live in:
 | `work-area.txt`, `taskbar.txt` | Screen-area recovery, removed once those are put back |
 | `suspended.txt` | Apps frozen by Freeze, so they can be resumed after a crash |
 | `game_priority.txt`, `power_plan.txt` | CPU priority and power-plan recovery |
+| `switching.txt` | Present only while a mode switch is running, so a crash can finish restoring the desktop |
+| `window-frame.txt` | The game window's previous frame, so Desktop Mode can put it back after a restart |
+| `app.log` | JSON lines for bug reports. When it passes 256 KiB it is renamed to `app.log.1` |
 
 Deleting `app.ron` starts over with the defaults. Leave the recovery files
 alone while the app is running; the next start uses them to undo a crash.
@@ -351,9 +354,14 @@ cargo xtask assets
 Run the tests and repository checks before sending your build into ranked:
 
 ```powershell
+cargo test -p bgd-logic
 cargo test --workspace
 cargo xtask check all
 ```
+
+`cargo test -p bgd-logic` does not need Windows. It covers the mode-switch
+steps, process family, monitor fallback, taskbar geometry, frame records, and
+the log file.
 
 `cargo xtask check all` covers formatting, strict Clippy, dependency auditing,
 and typo checks. GitHub Actions runs build, Clippy and tests on `windows-latest`
