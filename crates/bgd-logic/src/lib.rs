@@ -291,11 +291,18 @@ pub struct WindowFrame {
     pub top: i32,
     pub right: i32,
     pub bottom: i32,
+    /// The window that was made borderless. Older records lack it; readers
+    /// that predate it ignore the extra number.
+    pub hwnd: Option<u64>,
 }
 
 pub fn format_frame(frame: &WindowFrame) -> String {
+    let hwnd = frame
+        .hwnd
+        .map(|hwnd| format!(" {hwnd}"))
+        .unwrap_or_default();
     format!(
-        "{} {} {} {} {} {} {} {} {} {} {} {} {} {}\n",
+        "{} {} {} {} {} {} {} {} {} {} {} {} {} {}{hwnd}\n",
         frame.pid,
         frame.created,
         frame.style,
@@ -331,7 +338,44 @@ pub fn parse_frame(text: &str) -> Option<WindowFrame> {
         top: i32::try_from(take()?).ok()?,
         right: i32::try_from(take()?).ok()?,
         bottom: i32::try_from(take()?).ok()?,
+        hwnd: take()
+            .and_then(|hwnd| u64::try_from(hwnd).ok())
+            .filter(|&hwnd| hwnd != 0),
     })
+}
+
+/// A top-level window as the frame restore sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowInfo {
+    pub hwnd: u64,
+    pub pid: u32,
+    /// Unowned and not a tool window.
+    pub app: bool,
+    pub area: i64,
+}
+
+/// Which window gets a saved frame back: the very window that was made
+/// borderless while it still belongs to the process, else that process's main
+/// window (app windows first, then the biggest), never a splash or overlay
+/// merely because it was listed first.
+pub fn frame_window(saved: Option<u64>, pid: u32, windows: &[WindowInfo]) -> Option<u64> {
+    let own = || windows.iter().filter(|window| window.pid == pid);
+    saved
+        .and_then(|hwnd| own().find(|window| window.hwnd == hwnd))
+        .or_else(|| own().max_by_key(|window| (window.app, window.area)))
+        .map(|window| window.hwnd)
+}
+
+/// Whether `path` lies inside the folder `dir` (Windows rules: case and slash
+/// direction ignored). `C:\WindowsGames\x.exe` is not inside `C:\Windows`.
+pub fn is_inside_dir(path: &str, dir: &str) -> bool {
+    let normalize = |text: &str| text.replace('/', "\\").to_lowercase();
+    let (path, dir) = (normalize(path), normalize(dir));
+    let dir = dir.trim_end_matches('\\');
+    !dir.is_empty()
+        && path
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.starts_with('\\'))
 }
 
 /// `mode-state.ron` becomes `mode-state.ron.bad` so a broken file is kept
@@ -659,10 +703,54 @@ mod tests {
             top: 20,
             right: 30,
             bottom: 40,
+            hwnd: None,
         };
         assert_eq!(parse_frame(&format_frame(&frame)), Some(frame));
         assert_eq!(parse_frame("nope"), None);
         assert_eq!(parse_frame("1 2 3"), None);
+        let with_window = WindowFrame {
+            hwnd: Some(0x0003_0c2a),
+            ..frame
+        };
+        let text = format_frame(&with_window);
+        assert_eq!(parse_frame(&text), Some(with_window));
+        // A record written before the handle was saved still reads.
+        assert_eq!(
+            parse_frame("40 99 -1 256 1 0 -1 -1 -1 -1 10 20 30 40"),
+            Some(frame)
+        );
+    }
+
+    #[test]
+    fn the_saved_frame_goes_back_to_the_borderless_window_not_the_first_listed() {
+        let window = |hwnd, pid, app, area| WindowInfo {
+            hwnd,
+            pid,
+            app,
+            area,
+        };
+        let windows = [
+            window(1, 7, false, 400 * 300), // overlay listed first
+            window(2, 7, true, 3440 * 1440),
+            window(3, 9, true, 5_000_000),
+            window(4, 7, true, 800 * 600),
+        ];
+        assert_eq!(frame_window(Some(4), 7, &windows), Some(4));
+        // The handle is gone, or now belongs to another process.
+        assert_eq!(frame_window(Some(99), 7, &windows), Some(2));
+        assert_eq!(frame_window(Some(3), 7, &windows), Some(2));
+        assert_eq!(frame_window(None, 7, &windows), Some(2));
+        assert_eq!(frame_window(None, 8, &windows), None);
+    }
+
+    #[test]
+    fn only_paths_really_inside_a_folder_count() {
+        assert!(is_inside_dir(r"C:\Windows\System32\cmd.exe", r"C:\Windows"));
+        assert!(is_inside_dir("c:/windows/explorer.exe", r"C:\WINDOWS\"));
+        assert!(!is_inside_dir(r"C:\WindowsGames\game.exe", r"C:\Windows"));
+        assert!(!is_inside_dir(r"C:\Windows.old\game.exe", r"C:\Windows"));
+        assert!(!is_inside_dir(r"C:\Windows", r"C:\Windows"));
+        assert!(!is_inside_dir(r"D:\Games\x.exe", ""));
     }
 
     #[test]

@@ -432,11 +432,15 @@ impl Undo {
             top: self.placement.rcNormalPosition.top,
             right: self.placement.rcNormalPosition.right,
             bottom: self.placement.rcNormalPosition.bottom,
+            hwnd: Some(self.hwnd.0 as usize as u64),
         };
         let Some(path) = crate::gui::recovery_file(FRAME_FILE) else {
+            crate::journal::error("Window frame: the recovery folder is unavailable.");
             return;
         };
-        let _ = crate::gui::write_recovery(&path, &bgd_logic::format_frame(&frame));
+        if let Err(error) = crate::gui::write_recovery(&path, &bgd_logic::format_frame(&frame)) {
+            crate::journal::error(&format!("Window frame: {error}"));
+        }
     }
 }
 
@@ -461,10 +465,18 @@ pub(crate) fn load_saved_frame() -> Option<Undo> {
         clear_saved_frame();
         return None;
     }
-    let hwnd = top_level_windows()
+    let windows: Vec<bgd_logic::WindowInfo> = top_level_windows()
         .into_iter()
-        .find(|window| window.pid == frame.pid)
-        .map(|window| window.hwnd)?;
+        .map(|window| bgd_logic::WindowInfo {
+            hwnd: window.hwnd.0 as usize as u64,
+            pid: window.pid,
+            app: is_app_window(window.hwnd),
+            area: window.area,
+        })
+        .collect();
+    let hwnd = bgd_logic::frame_window(frame.hwnd, frame.pid, &windows)
+        .and_then(|hwnd| usize::try_from(hwnd).ok())
+        .map(|hwnd| HWND(hwnd as *mut c_void))?;
     let mut placement = WINDOWPLACEMENT {
         length: size_of::<WINDOWPLACEMENT>() as u32,
         flags: windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT_FLAGS(frame.flags),
@@ -704,8 +716,12 @@ pub fn start(exe: &Path, target: Option<WindowTarget>) -> Result<Started, String
         .spawn()
         .map_err(|error| format!("Could not start {}: {error}", exe.display()))?;
     let pid = child.id();
-    // ponytail: joined just after spawn, so a stub's first instants go untracked;
-    // CREATE_SUSPENDED would close that gap if a launcher ever races it.
+    // Joined just after spawn. CREATE_SUSPENDED would close the gap before the
+    // join, but it is deliberately not used: the gap is microseconds, while the
+    // new process is still in loader start-up and cannot have started children,
+    // and a game created suspended is the pattern anti-cheat drivers (EAC,
+    // BattlEye, Vanguard) watch for as code injection, so it risks a kick or ban
+    // for no practical gain.
     let job = Job::create()
         .filter(|job| job.assign(&child).is_ok())
         .map(Arc::new);
@@ -774,8 +790,7 @@ pub fn is_shortcut(path: &Path) -> bool {
 
 fn is_launcher(exe: &Path) -> bool {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
-    let lower = exe.to_string_lossy().to_lowercase();
-    lower.starts_with(&root.to_lowercase())
+    bgd_logic::is_inside_dir(&exe.to_string_lossy(), &root)
         || exe.file_name().is_some_and(|name| {
             LAUNCHER_PROCESSES.contains(&name.to_string_lossy().to_lowercase().as_str())
         })
