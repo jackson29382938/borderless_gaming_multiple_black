@@ -1,4 +1,5 @@
 //! A global hotkey that leaves Gaming Mode while a game has the whole screen.
+//! The combination is the user's choice (`bgd_logic::hotkey`); Ctrl+Alt+G by default.
 
 use std::{sync::mpsc, thread};
 
@@ -7,7 +8,7 @@ use windows::Win32::{
     System::Threading::GetCurrentThreadId,
     UI::{
         Input::KeyboardAndMouse::{
-            MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
+            HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
         },
         WindowsAndMessaging::{
             GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, WM_HOTKEY, WM_QUIT,
@@ -16,8 +17,7 @@ use windows::Win32::{
     },
 };
 
-/// What the button shows next to the Restore label.
-pub const LABEL: &str = "Ctrl+Alt+G";
+pub use bgd_logic::hotkey::Hotkey;
 
 const ID: i32 = 1;
 
@@ -29,7 +29,7 @@ pub struct ExitHotkey {
 impl ExitHotkey {
     /// Registers the hotkey and calls `on_press` from its thread for each press.
     /// `None` when another app already owns the combination.
-    pub fn register(on_press: impl Fn() + Send + 'static) -> Option<Self> {
+    pub fn register(hotkey: Hotkey, on_press: impl Fn() + Send + 'static) -> Option<Self> {
         let (ready, registered) = mpsc::channel();
         thread::spawn(move || {
             // Creates this thread's message queue so a quit posted early is not lost.
@@ -39,8 +39,8 @@ impl ExitHotkey {
                 RegisterHotKey(
                     None,
                     ID,
-                    MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                    u32::from(b'G'),
+                    HOT_KEY_MODIFIERS(hotkey.modifiers()) | MOD_NOREPEAT,
+                    hotkey.virtual_key(),
                 )
             }
             .is_ok();
@@ -77,8 +77,9 @@ mod tests {
     #[test]
     fn the_combination_can_only_be_held_once() {
         // Another running copy may already own it; only check what this process holds.
-        if let Some(_held) = ExitHotkey::register(|| {}) {
-            assert!(ExitHotkey::register(|| {}).is_none());
+        let hotkey = bgd_logic::hotkey::default_restore_hotkey();
+        if let Some(_held) = ExitHotkey::register(hotkey, || {}) {
+            assert!(ExitHotkey::register(hotkey, || {}).is_none());
         }
     }
 }

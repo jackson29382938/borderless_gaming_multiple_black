@@ -125,7 +125,12 @@ you press **Restore desktop mode** yourself.
 To leave Gaming Mode while the game is still running, press **Ctrl+Alt+G** from
 anywhere (it works over a fullscreen game), or use the tray icon. The shortcut
 is shown on the button and is only held while Gaming Mode is on; if another app
-already owns it, the button and the tray still work.
+already owns it, the app says so, and the button and the tray still work.
+
+The restore hotkey can be changed under **Application behavior → Restore
+hotkey**: Ctrl, Alt or Win (Shift optional) plus a letter, a digit or F1–F24,
+for example `Ctrl+Shift+F12`. A combination another app already owns is reported
+as soon as you enter it.
 
 The primary-display switch only happens when the chosen monitor is not already
 primary. It is checked with Windows before it is applied, keeps the monitors'

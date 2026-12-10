@@ -3,6 +3,7 @@
 //! The desktop crate asks these functions what to do, then performs the Win32
 //! calls. `CreatedAt` is the process table those calls stand in for.
 
+pub mod hotkey;
 pub mod model;
 pub mod records;
 pub mod settings;

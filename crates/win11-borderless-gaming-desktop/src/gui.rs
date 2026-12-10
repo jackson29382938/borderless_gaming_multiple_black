@@ -756,7 +756,9 @@ struct GuiApp {
     tray_taskbar_item: MenuItem,
     tray_menu_state: ModeVisualState,
     /// Whether the mode item currently names the restore hotkey.
-    tray_hotkey_hint: bool,
+    tray_hotkey_hint: Option<String>,
+    /// The restore-hotkey text field, applied on Enter or when it loses focus.
+    hotkey_draft: String,
     tray_tooltip: String,
     // Auto-hide was on and the Show taskbar button turned it off for now.
     taskbar_access: bool,
@@ -860,6 +862,13 @@ impl GuiApp {
         settings.window_transparency = settings
             .window_transparency
             .min(behavior::MAX_TRANSPARENCY_PERCENT);
+        if let Err(error) = bgd_logic::hotkey::parse_hotkey(&settings.restore_hotkey) {
+            errors.push(format!(
+                "Restore hotkey: {error} Using {} instead.",
+                bgd_logic::hotkey::DEFAULT_RESTORE_HOTKEY
+            ));
+            bgd_logic::hotkey::DEFAULT_RESTORE_HOTKEY.clone_into(&mut settings.restore_hotkey);
+        }
 
         match behavior::startup_at_login_enabled() {
             Ok(enabled) => settings.startup_at_login = enabled,
@@ -998,7 +1007,8 @@ impl GuiApp {
             tray_mode_without_resolution_item: tray_menu_items.mode_without_resolution,
             tray_taskbar_item: tray_menu_items.taskbar,
             tray_menu_state: mode_state,
-            tray_hotkey_hint: false,
+            tray_hotkey_hint: None,
+            hotkey_draft: String::new(),
             tray_tooltip: String::new(),
             taskbar_access: false,
             mode_transition: None,
@@ -1517,8 +1527,11 @@ impl GuiApp {
                 }
             }
         }
-        let hotkey = self.exit_hotkey.is_some();
-        let tooltip = tray_tooltip(state, hotkey);
+        let hotkey = self
+            .exit_hotkey
+            .is_some()
+            .then(|| self.restore_hotkey().to_string());
+        let tooltip = tray_tooltip(state, hotkey.as_deref());
         if tooltip != self.tray_tooltip && self.tray_icon.set_tooltip(Some(&tooltip)).is_ok() {
             self.tray_tooltip = tooltip;
         }
@@ -1533,10 +1546,9 @@ impl GuiApp {
             }
         }
         let (label, enabled) = tray_mode_menu_presentation(state);
-        let label = if hotkey && matches!(state, ModeVisualState::Gaming) {
-            format!("{label}  ({})", hotkey::LABEL)
-        } else {
-            label
+        let label = match &hotkey {
+            Some(keys) if matches!(state, ModeVisualState::Gaming) => format!("{label}  ({keys})"),
+            _ => label,
         };
         self.tray_mode_item.set_text(label);
         self.tray_hotkey_hint = hotkey;
@@ -1573,6 +1585,40 @@ impl GuiApp {
             self.settings.gaming_monitor_id.as_deref(),
         )
         .cloned()
+    }
+
+    /// The saved restore hotkey; a value that no longer parses means the default.
+    fn restore_hotkey(&self) -> hotkey::Hotkey {
+        bgd_logic::hotkey::restore_hotkey_or_default(&self.settings.restore_hotkey)
+    }
+
+    /// Validates and saves the typed hotkey. In Desktop Mode it is tried once so
+    /// a combination another app owns is reported now, not mid-game; in Gaming
+    /// Mode the live registration is replaced.
+    fn apply_hotkey_draft(&mut self) {
+        let keys = match bgd_logic::hotkey::parse_hotkey(&self.hotkey_draft) {
+            Ok(keys) => keys,
+            Err(error) => {
+                push_unique_error(&mut self.errors, format!("Restore hotkey: {error}"));
+                self.hotkey_draft = self.restore_hotkey().to_string();
+                return;
+            }
+        };
+        remove_errors_containing(&mut self.errors, "Restore hotkey:");
+        let label = keys.to_string();
+        self.hotkey_draft.clone_from(&label);
+        if label == self.restore_hotkey().to_string() && self.settings.restore_hotkey == label {
+            return;
+        }
+        let previous = self.restore_hotkey().to_string();
+        remove_errors_containing(&mut self.errors, &hotkey_in_use_message(&previous));
+        self.settings.restore_hotkey = label.clone();
+        if self.settings.gaming_mode_active {
+            self.exit_hotkey = None;
+            self.exit_hotkey_tried = false;
+        } else if hotkey::ExitHotkey::register(keys, || {}).is_none() {
+            push_unique_error(&mut self.errors, hotkey_in_use_message(&label));
+        }
     }
 
     /// A Gaming Mode display was chosen but is not attached now. An empty list
@@ -1840,18 +1886,13 @@ impl GuiApp {
             self.exit_hotkey_tried = true;
             let sender = self.exit_press_sender.clone();
             let context = context.clone();
-            self.exit_hotkey = hotkey::ExitHotkey::register(move || {
+            let keys = self.restore_hotkey();
+            self.exit_hotkey = hotkey::ExitHotkey::register(keys, move || {
                 let _ = sender.send(());
                 context.request_repaint();
             });
             if self.exit_hotkey.is_none() {
-                push_unique_error(
-                    &mut self.errors,
-                    format!(
-                        "{} is in use by another app, so it cannot restore the desktop. Use the tray icon instead.",
-                        hotkey::LABEL
-                    ),
-                );
+                push_unique_error(&mut self.errors, hotkey_in_use_message(&keys.to_string()));
             }
         }
     }
@@ -2235,7 +2276,7 @@ impl GuiApp {
     fn show_mode_button(&mut self, ui: &mut egui::Ui, state: ModeVisualState) {
         let (mut label, spinner) = mode_button_presentation(state);
         if matches!(state, ModeVisualState::Gaming) && self.exit_hotkey.is_some() {
-            label = format!("{label}  ({})", hotkey::LABEL);
+            label = format!("{label}  ({})", self.restore_hotkey());
         }
 
         let enabled = mode_button_enabled(state);
@@ -3179,6 +3220,26 @@ impl GuiApp {
         }
 
         accent_checkbox(ui, &mut self.settings.sounds_enabled, "Enable sounds");
+
+        if self.hotkey_draft.is_empty() {
+            self.hotkey_draft = self.restore_hotkey().to_string();
+        }
+        let hotkey_response = ui
+            .horizontal(|ui| {
+                ui.label(RichText::new("Restore hotkey").color(TEXT_MUTED));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.hotkey_draft)
+                        .desired_width(150.0)
+                        .hint_text(bgd_logic::hotkey::DEFAULT_RESTORE_HOTKEY),
+                )
+                .on_hover_text(
+                    "Leaves Gaming Mode from a full-screen game. Ctrl, Alt or Win plus a letter, digit or F1–F24.",
+                )
+            })
+            .inner;
+        if hotkey_response.lost_focus() {
+            self.apply_hotkey_draft();
+        }
 
         let previous_transparency = self.settings.window_transparency;
         let transparency_response =
@@ -4779,12 +4840,21 @@ fn tray_mode_menu_presentation(state: ModeVisualState) -> (String, bool) {
 
 /// The tray tooltip says which mode is on, and how to leave Gaming Mode from a
 /// full-screen game.
-fn tray_tooltip(state: ModeVisualState, hotkey: bool) -> String {
+fn hotkey_in_use_message(keys: &str) -> String {
+    format!(
+        "{keys} is in use by another app, so it cannot restore the desktop. Choose another restore hotkey or use the tray icon."
+    )
+}
+
+fn tray_tooltip(state: ModeVisualState, hotkey: Option<&str>) -> String {
     let status = match state {
         ModeVisualState::Desktop | ModeVisualState::EnterPressed => "Desktop Mode".to_owned(),
         ModeVisualState::Activating => "switching to Gaming Mode…".to_owned(),
-        ModeVisualState::Gaming | ModeVisualState::RestorePressed if hotkey => {
-            format!("Gaming Mode ({} restores the desktop)", hotkey::LABEL)
+        ModeVisualState::Gaming | ModeVisualState::RestorePressed if hotkey.is_some() => {
+            format!(
+                "Gaming Mode ({} restores the desktop)",
+                hotkey.unwrap_or_default()
+            )
         }
         ModeVisualState::Gaming | ModeVisualState::RestorePressed => "Gaming Mode".to_owned(),
         ModeVisualState::Restoring => "restoring Desktop Mode…".to_owned(),
@@ -5459,19 +5529,20 @@ mod tests {
     #[test]
     fn tray_tooltip_names_the_mode_and_the_restore_hotkey_only_when_held() {
         assert_eq!(
-            tray_tooltip(ModeVisualState::Desktop, true),
+            tray_tooltip(ModeVisualState::Desktop, Some("Ctrl+Alt+G")),
             "Borderless Gaming Desktop: Desktop Mode"
         );
         assert_eq!(
-            tray_tooltip(ModeVisualState::Gaming, true),
+            tray_tooltip(ModeVisualState::Gaming, Some("Ctrl+Alt+G")),
             "Borderless Gaming Desktop: Gaming Mode (Ctrl+Alt+G restores the desktop)"
         );
         assert_eq!(
-            tray_tooltip(ModeVisualState::Gaming, false),
+            tray_tooltip(ModeVisualState::Gaming, None),
             "Borderless Gaming Desktop: Gaming Mode"
         );
         assert!(
-            tray_tooltip(ModeVisualState::Restoring, true).ends_with("restoring Desktop Mode…")
+            tray_tooltip(ModeVisualState::Restoring, Some("Ctrl+Alt+G"))
+                .ends_with("restoring Desktop Mode…")
         );
         // Windows cuts notification-area tooltips at 127 characters.
         for state in [
@@ -5482,7 +5553,12 @@ mod tests {
             ModeVisualState::RestorePressed,
             ModeVisualState::Restoring,
         ] {
-            assert!(tray_tooltip(state, true).encode_utf16().count() < 128);
+            assert!(
+                tray_tooltip(state, Some("Ctrl+Alt+Shift+F12"))
+                    .encode_utf16()
+                    .count()
+                    < 128
+            );
         }
     }
 
