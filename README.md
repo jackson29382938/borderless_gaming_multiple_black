@@ -25,6 +25,9 @@
     <a href="https://github.com/syl20bnr/win11-borderless-gaming-desktop/blob/main/LICENSE">
       <img src="https://img.shields.io/badge/license-GPL--3.0-4ADE80?style=flat-square" alt="GPL-3.0 license">
     </a>
+    <a href="https://github.com/syl20bnr/win11-borderless-gaming-desktop/actions/workflows/ci.yml">
+      <img src="https://github.com/syl20bnr/win11-borderless-gaming-desktop/actions/workflows/ci.yml/badge.svg" alt="Windows CI">
+    </a>
   </p>
 </div>
 
@@ -287,6 +290,28 @@ game's control.
 > **Quit** closes the app without changing modes. Restore Desktop Mode first if
 > you want your everyday setup back.
 
+### Where settings are saved
+
+There is no separate config file to edit. Every choice in the window is the
+configuration, and it is saved on its own.
+
+On Windows the files live in:
+
+```text
+%APPDATA%\win11-borderless-gaming-desktop\data\
+```
+
+| File | What it holds |
+| --- | --- |
+| `app.ron` | Profiles, the selected game, Gaming options, the Keep open list, shortcut memory, sounds, startup and transparency |
+| `mode-state.ron` | The mode that is on, so a crash can still be restored |
+| `work-area.txt`, `taskbar.txt` | Screen-area recovery, removed once those are put back |
+| `suspended.txt` | Apps frozen by Freeze, so they can be resumed after a crash |
+| `game_priority.txt`, `power_plan.txt` | CPU priority and power-plan recovery |
+
+Deleting `app.ron` starts over with the defaults. Leave the recovery files
+alone while the app is running; the next start uses them to undo a crash.
+
 ## Build it yourself
 
 Requirements: **Windows 11** and **Rust 1.94 or newer**.
@@ -331,7 +356,8 @@ cargo xtask check all
 ```
 
 `cargo xtask check all` covers formatting, strict Clippy, dependency auditing,
-and typo checks.
+and typo checks. GitHub Actions runs build, Clippy and tests on `windows-latest`
+for every push and pull request.
 
 ### License
 

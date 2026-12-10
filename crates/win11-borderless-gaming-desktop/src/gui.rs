@@ -1961,12 +1961,12 @@ impl GuiApp {
             let _ = sender.send(pid);
             context.request_repaint();
         }) {
-            Ok(()) => {
-                self.watched_pid = Some(pid);
-                self.game_undo = started.undo;
-            }
+            Ok(()) => self.watched_pid = Some(pid),
             Err(error) => self.errors.push(error),
         }
+        // Keep the undo even when the process cannot be watched, so Desktop Mode
+        // can still put the frame back. Dropping it here leaves the window borderless.
+        self.game_undo = started.undo;
     }
 
     /// Holds the exit hotkey exactly while Gaming Mode is on; a combination another
@@ -2896,8 +2896,7 @@ impl GuiApp {
                 }
                 self.frozen_apps = 0;
                 self.quit_running = true;
-                self.apps_note =
-                    "Asking other apps to close, then forcing the rest...".to_owned();
+                self.apps_note = "Asking other apps to close, then forcing the rest...".to_owned();
                 let keep = keep.clone();
                 let (sender, context) = (self.quit_sender.clone(), context.clone());
                 thread::spawn(move || {

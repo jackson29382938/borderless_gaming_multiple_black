@@ -576,10 +576,7 @@ pub(crate) fn close_others(
 
 /// Ends each app that may be ended, and returns how many went and the titles of
 /// those still running. `end` says whether one process is gone.
-fn force_close(
-    stuck: &[&Target],
-    end: impl Fn(ProcessIdentity) -> bool,
-) -> (usize, Vec<String>) {
+fn force_close(stuck: &[&Target], end: impl Fn(ProcessIdentity) -> bool) -> (usize, Vec<String>) {
     let (mut forced, mut left) = (0, Vec::new());
     for app in stuck {
         if app.kind != Kind::Folder && end(app.process) {

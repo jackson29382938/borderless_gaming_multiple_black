@@ -421,10 +421,15 @@ impl Follower {
         let Some(original) = self.original.take() else {
             return;
         };
-        if let Some((window, _)) = taskbar_on(self.monitor) {
+        let found = taskbar_on(self.monitor);
+        if let Some((window, _)) = found {
             move_to(window, original);
         }
-        forget(original);
+        // A missing window means Explorer is not back yet. The disk record stays
+        // so the next start can still put the taskbar back.
+        if !taskbar_record_survives(true, found.is_some()) {
+            forget(original);
+        }
     }
 }
 
@@ -539,17 +544,31 @@ fn restore_recorded_taskbars() {
     let Ok(text) = fs::read_to_string(&path) else {
         return;
     };
+    let mut retry = Vec::new();
     for original in parse_records(&text) {
         let Some(info) = monitor_info_near(original) else {
             continue;
         };
-        if dock_in_area(original, info.rcMonitor, info.rcMonitor).is_some()
-            && let Some((window, _)) = taskbar_on(info.rcMonitor)
-        {
+        let fits = dock_in_area(original, info.rcMonitor, info.rcMonitor).is_some();
+        let window = fits.then(|| taskbar_on(info.rcMonitor)).flatten();
+        if let Some((window, _)) = window {
             move_to(window, original);
         }
+        if taskbar_record_survives(fits, window.is_some()) {
+            retry.push(original);
+        }
     }
-    let _ = fs::remove_file(path);
+    if retry.is_empty() {
+        let _ = fs::remove_file(path);
+    } else {
+        let _ = fs::write(path, record_of(&retry));
+    }
+}
+
+/// Keep the record when the taskbar still belongs on a monitor edge but its
+/// window is not there yet. A record that no longer fits an edge is dropped.
+fn taskbar_record_survives(fits_edge: bool, window_found: bool) -> bool {
+    fits_edge && !window_found
 }
 
 /// The work area of the monitor that holds `area`.
@@ -751,6 +770,13 @@ mod tests {
         let monitor = rect(0, 0, 1920, 1080);
         assert!(dock_in_area(rect(100, 900, 1800, 1000), monitor, monitor).is_none());
         assert!(dock_in_area(rect(0, 1032, 1920, 1080), monitor, monitor).is_some());
+    }
+
+    #[test]
+    fn a_taskbar_record_waits_until_its_window_is_back() {
+        assert!(taskbar_record_survives(true, false));
+        assert!(!taskbar_record_survives(true, true));
+        assert!(!taskbar_record_survives(false, false));
     }
 
     #[test]

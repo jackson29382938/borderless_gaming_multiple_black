@@ -54,9 +54,12 @@ fn enumerator() -> windows::core::Result<IMMDeviceEnumerator> {
 
 fn device_id(device: &IMMDevice) -> windows::core::Result<String> {
     let id = unsafe { device.GetId()? };
-    let value = unsafe { id.to_string()? };
+    let value = unsafe { id.to_string() };
+    // Freed even when the id is not valid UTF-16; returning early would leak it.
     unsafe { CoTaskMemFree(Some(id.as_ptr().cast())) };
-    Ok(value)
+    value.map_err(|error| {
+        windows::core::Error::new(windows::Win32::Foundation::E_FAIL, error.to_string())
+    })
 }
 
 fn friendly_name(device: &IMMDevice) -> windows::core::Result<String> {

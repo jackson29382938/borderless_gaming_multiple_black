@@ -140,7 +140,13 @@ impl Session {
     pub(crate) fn resolve(&self) -> GameProcesses {
         let own = unsafe { GetCurrentProcessId() };
         let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
-        let processes = processes();
+        // An empty Toolhelp snapshot is a failed read, not an empty machine.
+        // Forgetting `known` here would drop the game until the next good read.
+        let Some(processes) = verified_process_list(processes()) else {
+            let snapshot = known.clone();
+            drop(known);
+            return self.remembered(&snapshot);
+        };
         let job_pids = self.job.as_ref().and_then(|job| job.process_ids());
         let mut family = HashMap::new();
         for &(pid, _, ref name) in &processes {
@@ -191,33 +197,7 @@ impl Session {
         expand_children(&mut family, &processes, ProcessIdentity::read);
         *known = family.values().copied().collect();
 
-        let window_owner = top_level_windows()
-            .into_iter()
-            .filter(|window| {
-                family.contains_key(&window.pid)
-                    && is_app_window(window.hwnd)
-                    && !window_title(window.hwnd).is_empty()
-                    && window.area > 0
-            })
-            .filter(|window| {
-                self.handoff.is_none()
-                    || !self.exe.as_deref().is_some_and(|exe| {
-                        process_path(window.pid).is_some_and(|path| same_path(&path, exe))
-                    })
-            })
-            .max_by_key(|window| {
-                let path = process_path(window.pid);
-                let exact = |exe: Option<&Path>| {
-                    exe.is_some_and(|exe| path.as_deref().is_some_and(|path| same_path(path, exe)))
-                };
-                (
-                    exact(self.manual_exe.as_deref()),
-                    exact(self.handoff.as_deref()),
-                    window.area,
-                )
-            })
-            .and_then(|window| family.get(&window.pid).copied())
-            .filter(|identity| ProcessIdentity::read(identity.pid) == Some(*identity));
+        let window_owner = self.owner_of(&family);
 
         // Protect verified ancestors (for example a store launcher), without
         // treating everything that launcher ever started as part of this game.
@@ -251,6 +231,58 @@ impl Session {
             window_owner,
         }
     }
+
+    /// The last verified set, used when a process snapshot cannot be read.
+    fn remembered(&self, known: &HashSet<ProcessIdentity>) -> GameProcesses {
+        let family: HashMap<u32, ProcessIdentity> = known
+            .iter()
+            .copied()
+            .map(|identity| (identity.pid, identity))
+            .collect();
+        let window_owner = self.owner_of(&family);
+        let family: HashSet<_> = family.into_values().collect();
+        GameProcesses {
+            protected: family.clone(),
+            family,
+            window_owner,
+        }
+    }
+
+    /// The game window among `family`, preferring the exe that actually runs.
+    fn owner_of(&self, family: &HashMap<u32, ProcessIdentity>) -> Option<ProcessIdentity> {
+        top_level_windows()
+            .into_iter()
+            .filter(|window| {
+                family.contains_key(&window.pid)
+                    && is_app_window(window.hwnd)
+                    && !window_title(window.hwnd).is_empty()
+                    && window.area > 0
+            })
+            .filter(|window| {
+                self.handoff.is_none()
+                    || !self.exe.as_deref().is_some_and(|exe| {
+                        process_path(window.pid).is_some_and(|path| same_path(&path, exe))
+                    })
+            })
+            .max_by_key(|window| {
+                let path = process_path(window.pid);
+                let exact = |exe: Option<&Path>| {
+                    exe.is_some_and(|exe| path.as_deref().is_some_and(|path| same_path(path, exe)))
+                };
+                (
+                    exact(self.manual_exe.as_deref()),
+                    exact(self.handoff.as_deref()),
+                    window.area,
+                )
+            })
+            .and_then(|window| family.get(&window.pid).copied())
+            .filter(|identity| ProcessIdentity::read(identity.pid) == Some(*identity))
+    }
+}
+
+/// Toolhelp lists at least this process when the snapshot is readable.
+fn verified_process_list(processes: Vec<(u32, u32, String)>) -> Option<Vec<(u32, u32, String)>> {
+    (!processes.is_empty()).then_some(processes)
 }
 
 fn expand_children(
@@ -262,7 +294,9 @@ fn expand_children(
         !family.contains_key(&pid)
             && family.get(&parent).copied().is_some_and(|parent| {
                 identify(pid).is_some_and(|child| {
-                    child.created > parent.created && family.insert(pid, child).is_none()
+                    // Same clock tick still counts: Windows creation times are coarse.
+                    // A reused pid is older than the new parent, so it stays out.
+                    child.created >= parent.created && family.insert(pid, child).is_none()
                 })
             })
     }) {}
@@ -1608,19 +1642,28 @@ mod tests {
             (13, 12, String::new()),
             (12, 10, String::new()),
             (11, 10, String::new()),
+            (14, 10, String::new()),
             (20, 2, String::new()),
         ];
         let all = HashMap::from([
             (11, identity(11, 20)),
             (12, identity(12, 40)),
             (13, identity(13, 50)),
+            (14, identity(14, 30)),
             (20, identity(20, 60)),
         ]);
         expand_children(&mut family, &processes, |pid| all.get(&pid).copied());
         assert_eq!(
             family.keys().copied().collect::<HashSet<_>>(),
-            HashSet::from([10, 12, 13])
+            HashSet::from([10, 12, 13, 14])
         );
+    }
+
+    #[test]
+    fn an_empty_process_snapshot_is_not_a_list_of_processes() {
+        assert!(verified_process_list(Vec::new()).is_none());
+        let listed = verified_process_list(vec![(4, 0, "game.exe".to_owned())]).unwrap();
+        assert_eq!(listed, [(4, 0, "game.exe".to_owned())]);
     }
 
     #[test]
