@@ -56,7 +56,8 @@
 ### Development
 
 - `bgd-logic` holds the settings model and migrations, every recovery-file
-  parser, hotkey parsing, launch rules, the boost loop's decisions and the mode-switch rules;
+  parser, hotkey parsing, launch rules, launcher hand-off and window placement
+  (behind a `Desktop` trait, tested with a fake), the boost loop's decisions and the mode-switch rules;
   `cargo test -p bgd-logic` runs them on any OS.
 - The Windows unit tests also run under Wine after a cross build.
 - `docs/TESTING.md` is a manual Windows 11 smoke-test checklist.

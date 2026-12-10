@@ -92,6 +92,8 @@ change each step checks.
       Desktop Mode the hotkey starts Gaming Mode for the checked game; pressing
       it twice quickly does not bounce back. Turn it off: the hotkey does
       nothing in Desktop Mode.
+- [ ] In Gaming Mode, turn that setting on and off a few times. No "in use"
+      message appears and the hotkey still restores the desktop (#23).
 
 ## 8. Launchers (#13)
 
@@ -107,7 +109,8 @@ change each step checks.
       **Resume frozen apps**. The window keeps repainting (no "Not responding")
       and shows a progress note, then the usual result.
 - [ ] Start **Freeze other apps** and immediately press the restore hotkey. The
-      switch waits for the freeze, and Desktop Mode leaves no app frozen.
+      note adds "The mode switch follows when this finishes.", the switch
+      runs once the freeze is done, and Desktop Mode leaves no app frozen (#22).
 - [ ] With **Auto-freeze** on, enter Gaming Mode. "Auto-freeze paused N apps."
       appears once the game window has settled.
 

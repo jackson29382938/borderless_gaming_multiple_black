@@ -379,8 +379,9 @@ steps, process family, monitor fallback, taskbar geometry, frame records, the
 log file, the saved settings and `mode-state.ron` (versions, migrations and
 corrupt files), every crash-recovery text file (`work-area.txt`, `taskbar.txt`,
 `suspended.txt`, `game_priority.txt`, `power_plan.txt`, `window-layout.txt`),
-hotkey parsing, and the Gaming Mode boost loop (when the game counts as quit,
-auto-freeze, the power plan).
+hotkey parsing, the Gaming Mode boost loop (when the game counts as quit,
+auto-freeze, the power plan), and launcher hand-off and window placement, which
+run against a scripted fake desktop (`bgd_logic::desktop`) instead of Win32.
 
 Before a release, run the manual Windows 11 checklist in
 [docs/TESTING.md](docs/TESTING.md). Changes are listed in [CHANGELOG.md](CHANGELOG.md).
