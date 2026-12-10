@@ -300,8 +300,10 @@ game's control.
 - Only one instance runs; launching it again brings the existing window forward.
 
 > [!TIP]
-> **Quit** closes the app without changing modes. Restore Desktop Mode first if
-> you want your everyday setup back.
+> **Quit** in the tray restores Desktop Mode first, then closes the app. If the
+> restore fails, the app stays open so you can read the error and retry. A Quit
+> picked while **Freeze**, **Quit other apps** or **Free up memory** is running
+> happens as soon as that finishes.
 
 ### Where settings are saved
 

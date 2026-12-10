@@ -210,10 +210,27 @@ pub fn toggle_request(switching: bool, cleanup_running: bool) -> ToggleRequest {
     }
 }
 
-/// A tray Quit waits for a running switch or background cleanup instead of
-/// being dropped; when it runs it restores Desktop Mode first, as always.
-pub fn quit_waits(switching: bool, cleanup_running: bool) -> bool {
-    switching || cleanup_running
+/// What a tray Quit does now. It always restores Desktop Mode before closing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuitStep {
+    Now,
+    /// A switch still in its button animation has not changed Windows yet:
+    /// drop it and quit, rather than enter Gaming Mode (and launch the game)
+    /// only to restore it again.
+    CancelSwitch,
+    /// A background cleanup is running: quit when it ends, so Desktop Mode
+    /// does not resume apps that are still being frozen.
+    Wait,
+}
+
+pub fn quit_step(switching: bool, cleanup_running: bool) -> QuitStep {
+    if cleanup_running {
+        QuitStep::Wait
+    } else if switching {
+        QuitStep::CancelSwitch
+    } else {
+        QuitStep::Now
+    }
 }
 
 pub fn pick_by_id<'a, T>(
@@ -745,10 +762,11 @@ mod tests {
     }
 
     #[test]
-    fn a_tray_quit_waits_for_whatever_is_running() {
-        assert!(!quit_waits(false, false));
-        assert!(quit_waits(true, false));
-        assert!(quit_waits(false, true));
+    fn a_tray_quit_waits_for_a_cleanup_but_not_for_a_button_animation() {
+        assert_eq!(quit_step(false, false), QuitStep::Now);
+        assert_eq!(quit_step(true, false), QuitStep::CancelSwitch);
+        assert_eq!(quit_step(false, true), QuitStep::Wait);
+        assert_eq!(quit_step(true, true), QuitStep::Wait);
     }
 
     #[test]

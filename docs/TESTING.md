@@ -114,6 +114,8 @@ change each step checks.
 - [ ] Start **Quit other apps** and pick **Quit** in the tray right away. The
       note adds "Quitting when this finishes."; when it is done, Desktop Mode
       is restored (if Gaming Mode was on) and the app closes (#27).
+- [ ] Click **Activate Gaming Mode** and pick **Quit** in the tray during the
+      button animation. The app closes without starting the game (#27).
 - [ ] With **Auto-freeze** on, enter Gaming Mode. "Auto-freeze paused N apps."
       appears once the game window has settled.
 

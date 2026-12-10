@@ -824,7 +824,7 @@ struct GuiApp {
     /// A mode switch asked for while a background cleanup ran (the hotkey, the
     /// tray or the button), with its change-resolution choice.
     toggle_after_cleanup: Option<bool>,
-    /// A tray Quit asked for while a switch or background cleanup ran. It wins
+    /// A tray Quit asked for while a background cleanup ran. It wins
     /// over a queued switch, since quitting restores Desktop Mode anyway.
     quit_after_busy: bool,
     /// The previous process died mid-switch. Finish Desktop Mode on the first frame.
@@ -3640,18 +3640,24 @@ impl eframe::App for GuiApp {
                     }
                 }
                 TrayCommand::Quit => {
-                    if bgd_logic::quit_waits(self.mode_transition.is_some(), self.cleanup_running) {
-                        // Dropping it left Quit looking broken during the five
-                        // seconds of "Quit other apps".
-                        self.quit_after_busy = true;
-                        self.toggle_after_cleanup = None;
-                        const WAITING: &str = " Quitting when this finishes.";
-                        if self.cleanup_running && !self.apps_note.ends_with(WAITING) {
-                            self.apps_note.push_str(WAITING);
+                    match bgd_logic::quit_step(self.mode_transition.is_some(), self.cleanup_running)
+                    {
+                        bgd_logic::QuitStep::Wait => {
+                            // Dropping it left Quit looking broken during the
+                            // five seconds of "Quit other apps".
+                            self.quit_after_busy = true;
+                            self.toggle_after_cleanup = None;
+                            const WAITING: &str = " Quitting when this finishes.";
+                            if !self.apps_note.ends_with(WAITING) {
+                                self.apps_note.push_str(WAITING);
+                            }
                         }
-                        continue;
+                        bgd_logic::QuitStep::CancelSwitch => {
+                            self.clear_mode_transition();
+                            self.quit_from_tray(context, frame);
+                        }
+                        bgd_logic::QuitStep::Now => self.quit_from_tray(context, frame),
                     }
-                    self.quit_from_tray(context, frame);
                 }
             }
         }
@@ -3782,10 +3788,9 @@ impl eframe::App for GuiApp {
             }
         }
 
-        if self.quit_after_busy
-            && !bgd_logic::quit_waits(self.mode_transition.is_some(), self.cleanup_running)
-        {
+        if self.quit_after_busy && !self.cleanup_running {
             self.quit_after_busy = false;
+            self.clear_mode_transition();
             self.quit_from_tray(context, frame);
             gaming_mode = self.settings.gaming_mode_active;
         }
