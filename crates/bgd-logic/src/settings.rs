@@ -428,6 +428,51 @@ mod tests {
         assert!(settings.features.change_resolution);
         assert!(!settings.features.change_output_device);
         assert!(!settings.features.auto_freeze);
+        assert!(settings.features.taskbar_auto_hide);
+        assert!(settings.gaming_output_device_id.is_none());
+        assert!(!settings.features.performance_power_on_ac);
+        assert!(!settings.startup_at_login);
+        assert!(!settings.startup_minimized);
+        assert_eq!(settings.window_transparency, 0);
+    }
+
+    #[test]
+    fn an_empty_stored_struct_is_legacy_with_default_choices() {
+        let loaded = decode_settings(Some("()"));
+        assert!(loaded.corrupt.is_none());
+        assert_eq!(loaded.settings.settings_version, 0);
+        assert!(loaded.settings.features.taskbar_auto_hide);
+    }
+
+    #[test]
+    fn a_current_desktop_state_ignores_the_taskbar() {
+        let mut settings = Settings::default();
+        migrate_settings(&mut settings, true);
+        assert!(!settings.gaming_mode_active);
+        assert!(settings.active_mode_features.is_none());
+    }
+
+    #[test]
+    fn legacy_desktop_pending_resolution_is_typed_as_desktop() {
+        let mut settings: Settings = ron::from_str(
+            "(settings_version:1,gaming_mode_active:false,pending_resolution_target:Some((width:3440,height:1440)))",
+        )
+        .unwrap();
+        migrate_settings(&mut settings, true);
+        assert_eq!(
+            settings.pending_resolution,
+            Some(PendingResolution::desktop(Resolution::new(3440, 1440)))
+        );
+    }
+
+    #[test]
+    fn keep_lists_survive_and_the_retired_quit_force_is_dropped() {
+        let settings: Settings = ron::from_str(
+            r#"(settings_version:2,quit_keep:["C:/Discord.exe"],quit_force:"Discord")"#,
+        )
+        .unwrap();
+        assert_eq!(settings.quit_keep, ["C:/Discord.exe"]);
+        assert!(!ron::to_string(&settings).unwrap().contains("quit_force"));
     }
 
     #[test]

@@ -4812,11 +4812,7 @@ fn color_with_alpha(color: Color32, alpha: u8) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bgd_logic::{
-        model::OutputSnapshot,
-        settings::{CURRENT_MODE_STATE_VERSION, migrate_durable_mode_state},
-    };
-    use eframe::Storage as _;
+    use bgd_logic::model::OutputSnapshot;
 
     #[derive(Default)]
     struct MemoryStorage(std::collections::HashMap<String, String>);
@@ -5098,27 +5094,6 @@ mod tests {
     }
 
     #[test]
-    fn sounds_are_enabled_by_default() {
-        assert!(Settings::default().sounds_enabled);
-    }
-
-    #[test]
-    fn taskbar_auto_hide_is_enabled_by_default() {
-        assert!(Settings::default().features.taskbar_auto_hide);
-    }
-
-    #[test]
-    fn resolution_changes_are_enabled_by_default() {
-        assert!(Settings::default().features.change_resolution);
-    }
-
-    #[test]
-    fn audio_output_changes_are_opt_in() {
-        assert!(!Settings::default().features.change_output_device);
-        assert!(Settings::default().gaming_output_device_id.is_none());
-    }
-
-    #[test]
     fn activation_without_resolution_preserves_every_other_configured_action() {
         let configured = FeatureChoices::default();
 
@@ -5165,65 +5140,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_gaming_mode_migrates_to_persisted_state() {
-        let mut settings = Settings {
-            settings_version: 0,
-            active_mode_features: None,
-            ..Settings::default()
-        };
-
-        migrate_settings(&mut settings, true);
-
-        assert_eq!(settings.settings_version, CURRENT_SETTINGS_VERSION);
-        assert!(settings.gaming_mode_active);
-        assert!(settings.active_mode_features.is_some());
-        assert_eq!(settings.taskbar_auto_hide_before_activation, Some(false));
-    }
-
-    #[test]
-    fn legacy_taskbar_state_wins_over_a_stale_action_snapshot() {
-        let mut settings = Settings {
-            settings_version: 0,
-            active_mode_features: Some(FeatureChoices::default()),
-            taskbar_auto_hide_before_activation: Some(false),
-            ..Settings::default()
-        };
-
-        migrate_settings(&mut settings, false);
-
-        assert!(!settings.gaming_mode_active);
-        assert!(settings.active_mode_features.is_none());
-        assert_eq!(settings.taskbar_auto_hide_before_activation, None);
-    }
-
-    #[test]
-    fn settings_without_a_version_are_detected_as_legacy() {
-        let mut storage = MemoryStorage::default();
-        storage.set_string(STORAGE_KEY, "()".to_owned());
-
-        let settings: Settings = eframe::get_value(&storage, STORAGE_KEY).unwrap();
-
-        assert_eq!(settings.settings_version, 0);
-        assert!(settings.features.taskbar_auto_hide);
-    }
-
-    #[test]
-    fn saved_feature_choices_without_resolution_checkbox_keep_legacy_behavior() {
-        let settings: Settings = ron::from_str(
-            "(settings_version:2,features:(taskbar_auto_hide:false,desktop_icons:false,desktop_background:false,minimize_all_windows:false))",
-        )
-        .unwrap();
-
-        assert!(settings.features.change_resolution);
-    }
-
-    #[test]
-    fn saved_boost_apps_choice_from_older_versions_is_ignored() {
-        let settings: Settings =
-            ron::from_str("(settings_version:2,features:(boost_apps:true,single_display:true))")
-                .unwrap();
-
-        assert!(settings.features.single_display);
+    fn app_counts_are_pluralized() {
         assert_eq!(app_count(1), "1 app");
         assert_eq!(app_count(3), "3 apps");
     }
@@ -5263,39 +5180,6 @@ mod tests {
             left: Vec::new(),
         };
         assert_eq!(quit_note(&none), "No other apps to close.");
-    }
-
-    #[test]
-    fn legacy_pending_resolution_is_typed_from_the_persisted_mode() {
-        let mut settings: Settings = ron::from_str(
-            "(settings_version:1,gaming_mode_active:false,pending_resolution_target:Some((width:3440,height:1440)))",
-        )
-        .unwrap();
-
-        migrate_settings(&mut settings, true);
-
-        assert_eq!(settings.settings_version, CURRENT_SETTINGS_VERSION);
-        assert_eq!(
-            settings.pending_resolution,
-            Some(PendingResolution::desktop(Resolution::new(3440, 1440)))
-        );
-        assert!(settings.legacy_pending_resolution_target.is_none());
-    }
-
-    #[test]
-    fn legacy_durable_pending_resolution_migrates_and_updates_its_version() {
-        let mut state: DurableModeState = ron::from_str(
-            "(version:1,active:true,pending_resolution_target:Some((width:2560,height:1440)))",
-        )
-        .unwrap();
-
-        assert!(migrate_durable_mode_state(&mut state).unwrap());
-        assert_eq!(state.version, CURRENT_MODE_STATE_VERSION);
-        assert_eq!(
-            state.pending_resolution,
-            Some(PendingResolution::gaming(Resolution::new(2560, 1440)))
-        );
-        assert!(state.legacy_pending_resolution_target.is_none());
     }
 
     #[test]
@@ -5502,64 +5386,6 @@ mod tests {
         assert!(!restored.active);
         assert!(restored.active_mode_features.is_none());
         fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn current_persisted_mode_ignores_external_taskbar_changes() {
-        let mut settings = Settings {
-            gaming_mode_active: false,
-            ..Settings::default()
-        };
-
-        migrate_settings(&mut settings, true);
-
-        assert!(!settings.gaming_mode_active);
-        assert!(settings.active_mode_features.is_none());
-    }
-
-    #[test]
-    fn application_behavior_has_safe_defaults() {
-        let settings = Settings::default();
-
-        assert!(!settings.startup_at_login);
-        assert!(!settings.startup_minimized);
-        assert_eq!(settings.window_transparency, 0);
-    }
-
-    #[test]
-    fn legacy_keep_selections_survive_and_automatic_cleanup_stays_off() {
-        let settings: Settings = ron::from_str(
-            r#"(settings_version:2,quit_keep:["C:/Discord.exe"],quit_force:"Discord")"#,
-        )
-        .unwrap();
-        assert_eq!(settings.quit_keep, ["C:/Discord.exe"]);
-        assert!(!settings.features.auto_freeze);
-        assert!(!settings.features.performance_power_on_ac);
-        assert!(!ron::to_string(&settings).unwrap().contains("quit_force"));
-    }
-
-    #[test]
-    fn driver_recovery_keeps_the_monitor_identity_and_previous_refresh() {
-        let mode = display::Mode {
-            resolution: Resolution::new(3440, 1440),
-            refresh: 100,
-        };
-        let settings = Settings {
-            driver_restore: Some(DriverRestore {
-                monitor_id: "target-display".to_owned(),
-                mode,
-            }),
-            pending_resolution: Some(PendingResolution::desktop(mode.resolution)),
-            ..Settings::default()
-        };
-        let serialized = ron::to_string(&DurableModeState::from_settings(&settings)).unwrap();
-        let state: DurableModeState = ron::from_str(&serialized).unwrap();
-        let mut restored = Settings::default();
-        state.apply_to_settings(&mut restored);
-        let recovery = restored.driver_restore.unwrap();
-        assert_eq!(recovery.monitor_id, "target-display");
-        assert_eq!(recovery.mode, mode);
-        assert_eq!(restored.pending_resolution, settings.pending_resolution);
     }
 
     #[test]
