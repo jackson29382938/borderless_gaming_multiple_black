@@ -207,6 +207,26 @@ pub struct Rect {
     pub bottom: i32,
 }
 
+/// Whether the screen-area covers should change visibility, given the monitor
+/// they were laid out for and the monitor now found at that spot (`None` when
+/// Windows reports none). `Some(false)` hides them: the monitor was unplugged,
+/// moved, or changed resolution or scale, so the black covers would sit over the
+/// wrong pixels, possibly on another screen. `Some(true)` shows them again once the
+/// same monitor is back. `None` leaves them as they are.
+pub fn cover_visibility(expected: Rect, actual: Option<Rect>, shown: bool) -> Option<bool> {
+    let matches = actual == Some(expected);
+    (matches != shown).then_some(matches)
+}
+
+/// The saved Gaming Mode display is set but not attached, so the first monitor
+/// stands in for it. The caller says so rather than silently using another screen.
+pub fn saved_monitor_missing<'a>(
+    saved: Option<&str>,
+    mut attached: impl Iterator<Item = &'a str>,
+) -> bool {
+    saved.is_some_and(|saved| attached.all(|id| id != saved))
+}
+
 /// Average that does not overflow when the two edges are far apart.
 pub fn midpoint(a: i32, b: i32) -> i32 {
     ((i64::from(a) + i64::from(b)) / 2) as i32
@@ -663,5 +683,37 @@ mod tests {
         assert!(current.contains("two"));
         assert!(!current.contains(&"x".repeat(100)));
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn covers_hide_when_their_monitor_changes_and_return_with_it() {
+        let monitor = Rect {
+            left: 0,
+            top: 0,
+            right: 3440,
+            bottom: 1440,
+        };
+        let other = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        assert_eq!(cover_visibility(monitor, Some(monitor), true), None);
+        // Unplugged: the nearest monitor is another one, or none at all.
+        assert_eq!(cover_visibility(monitor, Some(other), true), Some(false));
+        assert_eq!(cover_visibility(monitor, None, true), Some(false));
+        assert_eq!(cover_visibility(monitor, Some(other), false), None);
+        // Plugged back in at the same place and mode.
+        assert_eq!(cover_visibility(monitor, Some(monitor), false), Some(true));
+    }
+
+    #[test]
+    fn a_missing_saved_monitor_is_reported_but_an_unset_one_is_not() {
+        let attached = ["a", "b"];
+        assert!(!saved_monitor_missing(None, attached.into_iter()));
+        assert!(!saved_monitor_missing(Some("b"), attached.into_iter()));
+        assert!(saved_monitor_missing(Some("c"), attached.into_iter()));
+        assert!(saved_monitor_missing(Some("c"), std::iter::empty()));
     }
 }

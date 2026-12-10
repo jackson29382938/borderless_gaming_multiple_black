@@ -1113,6 +1113,14 @@ impl GuiApp {
                 self.activation_changes_resolution && !card_wins,
             );
             self.activation_changes_resolution = true;
+            if self.gaming_monitor_missing()
+                && let Some(monitor) = self.target_monitor()
+            {
+                self.errors.push(format!(
+                    "The saved Gaming Mode display is not connected, so Gaming Mode used {} instead.",
+                    monitor.label
+                ));
+            }
             let previous_pending_resolution = self.settings.pending_resolution;
             let previous_output_snapshot = self.settings.output_before_activation.clone();
             let previous_primary = self.settings.primary_before_activation.clone();
@@ -1522,6 +1530,17 @@ impl GuiApp {
         .cloned()
     }
 
+    /// A Gaming Mode display was chosen but is not attached now. An empty list
+    /// means enumeration failed, which is not the same as unplugged.
+    fn gaming_monitor_missing(&self) -> bool {
+        let monitors = display::monitors();
+        !monitors.is_empty()
+            && bgd_logic::saved_monitor_missing(
+                self.settings.gaming_monitor_id.as_deref(),
+                monitors.iter().map(|monitor| monitor.id.as_str()),
+            )
+    }
+
     /// The current primary monitor's id, when the chosen monitor is another one.
     fn primary_to_replace(&self) -> Option<String> {
         self.target_monitor().filter(|monitor| !monitor.primary)?;
@@ -1911,6 +1930,15 @@ impl GuiApp {
                 .into_iter()
                 .find(|monitor| monitor.id == restore.monitor_id)
                 .ok_or("Reconnect the Gaming Mode display to finish the resolution change.")?,
+            // Without an exact record the desktop size would otherwise go to
+            // whichever monitor stands in for an unplugged Gaming display.
+            None if pending.profile == ResolutionProfile::Desktop
+                && self.gaming_monitor_missing() =>
+            {
+                return Err(
+                    "Reconnect the Gaming Mode display to finish the resolution change.".to_owned(),
+                );
+            }
             None => self
                 .target_monitor()
                 .ok_or("The Gaming Mode display is unavailable.")?,

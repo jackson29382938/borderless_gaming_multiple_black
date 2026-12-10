@@ -20,9 +20,10 @@ use windows::{
         UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW,
             GetMessageW, GetWindowRect, IDC_ARROW, LoadCursorW, MSG, PostThreadMessageW,
-            RegisterClassW, SPI_SETWORKAREA, SPIF_SENDCHANGE, SWP_NOACTIVATE, SWP_NOZORDER,
-            SetTimer, SetWindowPos, SystemParametersInfoW, WM_QUIT, WM_TIMER, WNDCLASSW,
-            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+            RegisterClassW, SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_HIDE, SW_SHOWNOACTIVATE,
+            SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowPos, ShowWindow,
+            SystemParametersInfoW, WM_QUIT, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
         },
     },
     core::w,
@@ -256,10 +257,28 @@ fn run_masks(
             original: None,
         };
         SetTimer(None, 0, FOLLOW_MS, None);
+        let mut shown = true;
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
             if message.message == WM_TIMER {
-                follower.follow();
+                // A monitor unplugged, moved or rescaled during Gaming Mode would
+                // leave topmost black covers over the wrong pixels. Explorer lays
+                // its taskbars out again itself after a display change.
+                let actual = monitor_info_near(follower.monitor).map(|info| info.rcMonitor);
+                if let Some(show) = bgd_logic::cover_visibility(
+                    as_logic_rect(follower.monitor),
+                    actual.map(as_logic_rect),
+                    shown,
+                ) {
+                    shown = show;
+                    let command = if show { SW_SHOWNOACTIVATE } else { SW_HIDE };
+                    for &window in &windows {
+                        let _ = ShowWindow(window, command);
+                    }
+                }
+                if shown {
+                    follower.follow();
+                }
             } else {
                 DispatchMessageW(&message);
             }
