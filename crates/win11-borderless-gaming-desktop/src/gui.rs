@@ -796,8 +796,7 @@ struct GuiApp {
     cleanup_prompt: Option<(CleanupAction, Vec<game::RunningApp>)>,
     next_boost_check: Instant,
     auto_freeze_applied: bool,
-    observed_game: Option<game::ProcessIdentity>,
-    missing_game_polls: u8,
+    game_watch: bgd_logic::boost::GameWatch<game::ProcessIdentity>,
     // Every game process already raised to Above normal.
     tuned_games: HashSet<game::ProcessIdentity>,
     last_ac_status: Option<bool>,
@@ -1046,8 +1045,7 @@ impl GuiApp {
             cleanup_prompt: None,
             next_boost_check: Instant::now(),
             auto_freeze_applied: false,
-            observed_game: None,
-            missing_game_polls: 0,
+            game_watch: bgd_logic::boost::GameWatch::default(),
             tuned_games: HashSet::new(),
             last_ac_status: None,
             game_undo,
@@ -1897,8 +1895,7 @@ impl GuiApp {
         self.manual_game = None;
         self.next_boost_check = Instant::now();
         self.auto_freeze_applied = false;
-        self.observed_game = None;
-        self.missing_game_polls = 0;
+        self.game_watch = bgd_logic::boost::GameWatch::default();
         self.tuned_games.clear();
         self.last_ac_status = None;
         let sender = self.game_exit_sender.clone();
@@ -1954,7 +1951,7 @@ impl GuiApp {
         let Some(features) = self.settings.active_mode_features.as_ref() else {
             return;
         };
-        let auto_freeze = features.auto_freeze && !self.auto_freeze_applied;
+        let auto_freeze = features.auto_freeze;
         let priority = features.boost_performance;
         let power = features.performance_power_on_ac;
         if self.mode_transition.is_some() || self.cleanup_running {
@@ -1970,26 +1967,19 @@ impl GuiApp {
         context.request_repaint_after(INTERVAL);
         let resolved = game.resolve();
         let owner = resolved.window_owner;
-        let stable_owner =
-            owner.is_some() && owner == self.observed_game && self.missing_game_polls == 0;
-        if let Some(owner) = owner {
-            self.observed_game = Some(owner);
-            self.missing_game_polls = 0;
-        } else if self
-            .observed_game
-            .is_some_and(|game| game::ProcessIdentity::read(game.pid) != Some(game))
-        {
-            self.missing_game_polls += 1;
-            if self.missing_game_polls >= 2 {
-                self.request_mode_toggle(context, animation_time);
-                return;
-            }
+        // Only read when the window is gone: a minimized game still owns the
+        // boost until its process exits.
+        let observed_alive = owner.is_none()
+            && self
+                .game_watch
+                .observed
+                .is_some_and(|game| game::ProcessIdentity::read(game.pid) == Some(game));
+        let tick = self.game_watch.tick(owner, observed_alive);
+        if tick.gone {
+            self.request_mode_toggle(context, animation_time);
+            return;
         }
-        // A minimized game still owns the boost until its process exits.
-        let running = owner.or_else(|| {
-            self.observed_game
-                .filter(|game| game::ProcessIdentity::read(game.pid) == Some(*game))
-        });
+        let running = tick.running;
         if priority {
             // The exe that was started and the exe that actually runs are often not
             // the same (a launcher hands off to the real game), so raise every
@@ -1999,9 +1989,10 @@ impl GuiApp {
                     push_unique_error(&mut self.errors, error);
                 }
             }
-            if resolved.family.is_empty()
-                && !self.tuned_games.is_empty()
-                && let Err(error) = perf::release_priority()
+            if bgd_logic::boost::release_priority_due(
+                resolved.family.is_empty(),
+                self.tuned_games.is_empty(),
+            ) && let Err(error) = perf::release_priority()
             {
                 push_unique_error(&mut self.errors, error);
             }
@@ -2009,7 +2000,9 @@ impl GuiApp {
         }
         if power {
             let on_ac = running.is_some() && perf::on_ac_power();
-            if self.last_ac_status != Some(on_ac) {
+            if let Some(on_ac) =
+                bgd_logic::boost::power_change(self.last_ac_status, running.is_some(), on_ac)
+            {
                 let result = if on_ac {
                     perf::power_high()
                 } else {
@@ -2021,7 +2014,7 @@ impl GuiApp {
                 self.last_ac_status = Some(on_ac);
             }
         }
-        if auto_freeze && stable_owner {
+        if bgd_logic::boost::auto_freeze_due(auto_freeze, self.auto_freeze_applied, tick.stable) {
             self.auto_freeze_applied = true;
             if self.frozen_apps == 0 {
                 match self.cleanup_scope() {
