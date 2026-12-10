@@ -218,8 +218,9 @@ maximum (native) resolution in the picker; nothing changes until you press
 where it was, how big, whether it was maximized, and the order they were
 stacked. Desktop Mode puts each one back that way, and a window that was already
 minimized stays minimized. Windows you opened during the game stay where they
-are, and the layout is kept in memory only, so it is lost if the app restarts
-while a mode is on. The app's own window is left alone.
+are. The layout is also saved to disk, so a crash or restart during Gaming Mode
+still brings the windows back. A window is only touched if it still belongs to
+the same process. The app's own window is left alone.
 
 ### Freeze or quit other apps
 
@@ -287,9 +288,11 @@ game's control.
 
 - Closing the window or pressing `Alt+F4` hides the app in the system tray.
 - The app has its own taskbar button and also floats free; a normal Windows minimize minimizes to the taskbar.
+- Hovering the tray icon shows the mode and, when it is held, the restore hotkey.
 - Left- or right-clicking the tray icon opens a menu: **Open**, every saved game
-  (click one to select that profile and start Gaming Mode; they are disabled
-  while Gaming Mode is on), the mode switch, **Activate without resolution**,
+  as "Gaming Mode for ⟨game⟩" with a check mark on the selected one (click one to
+  select that profile and start Gaming Mode; they are disabled while Gaming Mode
+  is on), the mode switch (showing the restore hotkey in Gaming Mode), **Activate without resolution**,
   **Show taskbar** (Gaming Mode only: turns auto-hide off so you can use the
   taskbar, and back on when pressed again or when Desktop Mode returns), and
   **Quit**. The same **Show taskbar** button sits under the mode button.
@@ -320,6 +323,8 @@ On Windows the files live in:
 | `game_priority.txt`, `power_plan.txt` | CPU priority and power-plan recovery |
 | `switching.txt` | Present only while a mode switch is running, so a crash can finish restoring the desktop |
 | `window-frame.txt` | The game window's previous frame, so Desktop Mode can put it back after a restart |
+| `window-layout.txt` | Windows minimized by Gaming Mode, so they come back after a crash or restart |
+| `gui-settings.bad.ron`, `*.bad` | Copies of a settings, mode-state or power-plan file that could not be read, kept for bug reports |
 | `app.log` | JSON lines for bug reports. When it passes 256 KiB it is renamed to `app.log.1` |
 
 Deleting `app.ron` starts over with the defaults. Leave the recovery files
@@ -372,8 +377,13 @@ cargo xtask check all
 `cargo test -p bgd-logic` does not need Windows. It covers the mode-switch
 steps, process family, monitor fallback, taskbar geometry, frame records, the
 log file, the saved settings and `mode-state.ron` (versions, migrations and
-corrupt files), and every crash-recovery text file (`work-area.txt`, `taskbar.txt`,
-`suspended.txt`, `game_priority.txt`, `power_plan.txt`).
+corrupt files), every crash-recovery text file (`work-area.txt`, `taskbar.txt`,
+`suspended.txt`, `game_priority.txt`, `power_plan.txt`, `window-layout.txt`),
+hotkey parsing, and the Gaming Mode boost loop (when the game counts as quit,
+auto-freeze, the power plan).
+
+Before a release, run the manual Windows 11 checklist in
+[docs/TESTING.md](docs/TESTING.md). Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
 On Linux the Windows unit tests also run under Wine after a cross build:
 `cargo test --target x86_64-pc-windows-gnu -p win11-borderless-gaming-desktop --no-run`,
