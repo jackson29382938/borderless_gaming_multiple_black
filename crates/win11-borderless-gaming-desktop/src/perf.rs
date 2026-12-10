@@ -20,6 +20,8 @@ use windows::{
     core::{GUID, Owned},
 };
 
+use bgd_logic::records::{self, PowerRecord, PriorityRecord};
+
 use crate::{game::ProcessIdentity, gui};
 
 const POWER_FILE: &str = "power_plan.txt";
@@ -47,7 +49,11 @@ pub(crate) fn power_high() -> Result<(), String> {
             "Performance: restore the previous power plan before applying a new one.".to_owned(),
         );
     }
-    gui::write_recovery(&path, &format!("{} {}", encode(original), encode(HIGH)))?;
+    let record = PowerRecord {
+        original: original.to_u128(),
+        applied: Some(HIGH.to_u128()),
+    };
+    gui::write_recovery(&path, &records::format_power(record))?;
     if unsafe { PowerSetActiveScheme(None, Some(ptr::from_ref(&HIGH))) } == ERROR_SUCCESS {
         Ok(())
     } else {
@@ -93,13 +99,18 @@ fn raise(identity: ProcessIdentity, path: &Path) -> Result<(), String> {
     }
     // Record first, so a crash between the two steps still restores the process.
     let previous = fs::read_to_string(path).unwrap_or_default();
-    gui::write_recovery(
-        path,
-        &format!(
-            "{previous}{} {} {original}\n",
-            identity.pid, identity.created
-        ),
-    )?;
+    // A torn last line must not swallow the new record.
+    let separator = if previous.is_empty() || previous.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    let line = records::format_priority(PriorityRecord {
+        pid: identity.pid,
+        created: identity.created,
+        original,
+    });
+    gui::write_recovery(path, &format!("{previous}{separator}{line}"))?;
     if let Err(error) = unsafe { SetPriorityClass(*process, ABOVE_NORMAL_PRIORITY_CLASS) } {
         if previous.is_empty() {
             let _ = fs::remove_file(path);
@@ -112,43 +123,51 @@ fn raise(identity: ProcessIdentity, path: &Path) -> Result<(), String> {
 }
 
 /// Puts every raised game process back, one recovery line each. Processes that
-/// exited, or whose priority changed since, are left alone.
+/// exited, or whose priority changed since, are left alone. A line that cannot
+/// be read is dropped (it could never be restored); a process Windows refused
+/// to restore stays on disk for the next try.
 pub(crate) fn release_priority() -> Result<(), String> {
-    restore_record(PRIORITY_FILE, |text| {
-        text.lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(restore_priority)
-            // Restore every process even after a failure, then report the first one.
-            .collect::<Vec<_>>()
-            .into_iter()
-            .collect()
-    })
+    let Some(path) = gui::recovery_file(PRIORITY_FILE) else {
+        return Ok(());
+    };
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("Could not read {PRIORITY_FILE}: {error}")),
+    };
+    let (saved, malformed) = records::parse_priorities(&text);
+    if malformed > 0 {
+        crate::journal::error(&format!(
+            "Game CPU priority: dropped {malformed} unreadable recovery line(s)."
+        ));
+    }
+    let mut first_error = None;
+    let retry: String = saved
+        .into_iter()
+        .filter(|&record| match restore_priority(record) {
+            Ok(()) => false,
+            Err(error) => {
+                first_error.get_or_insert(error);
+                true
+            }
+        })
+        .map(records::format_priority)
+        .collect();
+    if retry.is_empty() {
+        fs::remove_file(&path)
+            .map_err(|error| format!("Could not clear {PRIORITY_FILE}: {error}"))?;
+    } else {
+        gui::write_recovery(&path, &retry)?;
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
-fn restore_priority(line: &str) -> Result<(), String> {
-    let mut fields = line.split_whitespace();
-    let malformed = || "Game CPU priority: invalid recovery record.".to_owned();
-    let pid = fields
-        .next()
-        .and_then(|value| value.parse().ok())
-        .ok_or_else(malformed)?;
-    let created = fields
-        .next()
-        .and_then(|value| value.parse().ok())
-        .ok_or_else(malformed)?;
-    let original = fields
-        .next()
-        .and_then(|value| value.parse().ok())
-        .ok_or_else(malformed)?;
-    if ![
-        IDLE_PRIORITY_CLASS.0,
-        BELOW_NORMAL_PRIORITY_CLASS.0,
-        NORMAL_PRIORITY_CLASS.0,
-    ]
-    .contains(&original)
-    {
-        return Err(malformed());
-    }
+fn restore_priority(record: PriorityRecord) -> Result<(), String> {
+    let PriorityRecord {
+        pid,
+        created,
+        original,
+    } = record;
     let identity = ProcessIdentity { pid, created };
     let process = match unsafe {
         OpenProcess(
@@ -175,48 +194,39 @@ fn restore_priority(line: &str) -> Result<(), String> {
     }
 }
 
+/// Puts the power plan back. An unreadable record is set aside as `.bad`: kept,
+/// it would block every later boost (`power_high` refuses while it exists).
 pub(crate) fn release_power() -> Result<(), String> {
-    restore_record(POWER_FILE, |text| {
-        let mut fields = text.split_whitespace();
-        let original = fields
-            .next()
-            .and_then(decode)
-            .ok_or("Invalid power plan recovery record.")?;
-        let current = active_scheme().ok_or("Could not read the power plan during restore.")?;
-        let unchanged = match fields.next() {
-            Some(applied) => decode(applied) == Some(current),
-            // Older releases recorded only the original plan.
-            None => current == HIGH || current == ULTIMATE,
-        };
-        if unchanged
-            && unsafe { PowerSetActiveScheme(None, Some(ptr::from_ref(&original))) }
-                != ERROR_SUCCESS
-        {
-            return Err("Windows could not restore the original power plan.".to_owned());
-        }
-        Ok(())
-    })
-}
-
-pub(crate) fn release() -> Result<(), String> {
-    let priority = release_priority();
-    priority.and(release_power())
-}
-
-fn restore_record(
-    name: &str,
-    restore: impl FnOnce(&str) -> Result<(), String>,
-) -> Result<(), String> {
-    let Some(path) = gui::recovery_file(name) else {
+    let Some(path) = gui::recovery_file(POWER_FILE) else {
         return Ok(());
     };
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(format!("Could not read {name}: {error}")),
+        Err(error) => return Err(format!("Could not read {POWER_FILE}: {error}")),
     };
-    restore(&text)?;
-    fs::remove_file(path).map_err(|error| format!("Could not clear {name}: {error}"))
+    let Some(record) = records::parse_power(&text) else {
+        let bad = bgd_logic::quarantine_path(&path);
+        let _ = fs::rename(&path, &bad);
+        return Err(format!(
+            "The power plan recovery record was unreadable and was set aside as {}. Check the power plan in Windows settings.",
+            bad.display()
+        ));
+    };
+    let current = active_scheme().ok_or("Could not read the power plan during restore.")?;
+    let high = [HIGH.to_u128(), ULTIMATE.to_u128()];
+    if records::power_should_restore(record, current.to_u128(), &high) {
+        let original = GUID::from_u128(record.original);
+        if unsafe { PowerSetActiveScheme(None, Some(ptr::from_ref(&original))) } != ERROR_SUCCESS {
+            return Err("Windows could not restore the original power plan.".to_owned());
+        }
+    }
+    fs::remove_file(&path).map_err(|error| format!("Could not clear {POWER_FILE}: {error}"))
+}
+
+pub(crate) fn release() -> Result<(), String> {
+    let priority = release_priority();
+    priority.and(release_power())
 }
 
 fn active_scheme() -> Option<GUID> {
@@ -229,25 +239,12 @@ fn active_scheme() -> Option<GUID> {
     Some(guid)
 }
 
-fn encode(scheme: GUID) -> String {
-    format!("{:032x}", scheme.to_u128())
-}
-
-fn decode(text: &str) -> Option<GUID> {
-    u128::from_str_radix(text.trim(), 16)
-        .ok()
-        .map(GUID::from_u128)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn power_plans_round_trip() {
-        assert_eq!(decode(&encode(HIGH)), Some(HIGH));
-        assert_eq!(decode(&encode(ULTIMATE)), Some(ULTIMATE));
-        assert_eq!(decode("not a guid"), None);
+    fn the_active_power_plan_can_be_read() {
         assert!(active_scheme().is_some());
     }
 
@@ -277,7 +274,11 @@ mod tests {
         let record = fs::read_to_string(&path).unwrap();
         let _ = fs::remove_file(&path);
         let raised = (class(launcher.id()), class(game.id()));
-        let restored = record.lines().map(restore_priority).collect::<Vec<_>>();
+        let restored = records::parse_priorities(&record)
+            .0
+            .into_iter()
+            .map(restore_priority)
+            .collect::<Vec<_>>();
         let after = (class(launcher.id()), class(game.id()));
         let _ = (launcher.kill(), game.kill());
 

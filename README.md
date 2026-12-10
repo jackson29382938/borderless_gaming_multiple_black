@@ -360,8 +360,15 @@ cargo xtask check all
 ```
 
 `cargo test -p bgd-logic` does not need Windows. It covers the mode-switch
-steps, process family, monitor fallback, taskbar geometry, frame records, and
-the log file.
+steps, process family, monitor fallback, taskbar geometry, frame records, the
+log file, the saved settings and `mode-state.ron` (versions, migrations and
+corrupt files), and every crash-recovery text file (`work-area.txt`, `taskbar.txt`,
+`suspended.txt`, `game_priority.txt`, `power_plan.txt`).
+
+On Linux the Windows unit tests also run under Wine after a cross build:
+`cargo test --target x86_64-pc-windows-gnu -p win11-borderless-gaming-desktop --no-run`,
+then run the printed test exe with `wine`. Two tests need a real Windows
+session (the active power plan and a process's parent) and fail under Wine.
 
 `cargo xtask check all` covers formatting, strict Clippy, dependency auditing,
 and typo checks. GitHub Actions runs build, Clippy and tests on `windows-latest`

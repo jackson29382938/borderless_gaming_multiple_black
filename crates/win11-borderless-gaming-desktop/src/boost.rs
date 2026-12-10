@@ -841,19 +841,11 @@ fn record(frozen: &[(u32, u64)]) -> Result<(), String> {
 }
 
 fn format(frozen: &[(u32, u64)]) -> String {
-    frozen
-        .iter()
-        .map(|(pid, stamp)| format!("{pid} {stamp}\n"))
-        .collect()
+    bgd_logic::records::format_frozen(frozen)
 }
 
 fn parse(text: &str) -> Vec<(u32, u64)> {
-    text.lines()
-        .filter_map(|line| {
-            let (pid, stamp) = line.split_once(' ')?;
-            Some((pid.parse().ok()?, stamp.parse().ok()?))
-        })
-        .collect()
+    bgd_logic::records::parse_frozen(text)
 }
 
 #[cfg(test)]

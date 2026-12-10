@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::HashSet,
     error::Error,
     fs::{self, OpenOptions},
     io::Write as _,
@@ -18,7 +18,6 @@ use eframe::egui::{
     RichText, Stroke, StrokeKind, TextStyle, Vec2, WidgetInfo, WidgetType,
 };
 use raw_window_handle::RawWindowHandle;
-use serde::{Deserialize, Serialize};
 use tray_icon::{
     Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent,
     menu::{ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem},
@@ -39,21 +38,25 @@ use crate::sound;
 use crate::{
     app::{self, ToggleOptions},
     area,
-    audio::{self, OutputDevice, OutputSnapshot},
+    audio::{self, OutputDevice},
     behavior, boost,
     display::{self, ChangeOutcome, DisplayError, Resolution},
     game, hotkey, layout, perf,
+};
+use bgd_logic::settings::{
+    CURRENT_SETTINGS_VERSION, DriverRestore, DurableModeState, FeatureChoices, GameProfile,
+    ModeStateError, PendingResolution, ResolutionProfile, Settings, decode_mode_state,
+    encode_mode_state, migrate_settings, shortcut_key,
 };
 
 const APP_ID: &str = "win11-borderless-gaming-desktop";
 const APP_TITLE: &str = "Borderless Gaming Desktop";
 const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const STORAGE_KEY: &str = "gui-settings";
-const CURRENT_SETTINGS_VERSION: u8 = 2;
-const CURRENT_MODE_STATE_VERSION: u8 = 2;
 const MODE_STATE_FILE_NAME: &str = "mode-state.ron";
 const MODE_STATE_TEMP_FILE_NAME: &str = "mode-state.tmp";
 const SWITCHING_FILE: &str = "switching.txt";
+const CORRUPT_SETTINGS_FILE: &str = "gui-settings.bad.ron";
 const EFRAME_WINDOW_STORAGE_KEY: &str = "window";
 const EFRAME_MEMORY_STORAGE_KEY: &str = "egui";
 const MODE_BUTTON_CLICK_ANIMATION_SECONDS: f64 = 0.16;
@@ -150,56 +153,14 @@ fn window_icon() -> Option<egui::IconData> {
     })
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default)]
-struct FeatureChoices {
-    change_resolution: bool,
-    change_output_device: bool,
-    taskbar_auto_hide: bool,
-    desktop_icons: bool,
-    desktop_background: bool,
-    minimize_all_windows: bool,
-    // Only acts when the chosen monitor is not already the primary one.
-    make_monitor_primary: bool,
-    // Where the game's picture sits on the monitor when the driver does not.
-    screen_area: area::ScreenArea,
-    // Minimizing, freezing and quitting apps leave other monitors alone.
-    single_display: bool,
-    boost_performance: bool,
-    auto_freeze: bool,
-    performance_power_on_ac: bool,
+/// Win32-side helpers for the saved choices; the data lives in `bgd_logic`.
+trait FeatureChoicesExt {
+    fn toggle_options(&self) -> ToggleOptions;
+    /// The monitor whose windows and apps are touched; `None` means all of them.
+    fn scope(&self, monitor: Option<&display::Monitor>) -> Option<display::Bounds>;
 }
 
-#[allow(clippy::derivable_impls)]
-impl Default for FeatureChoices {
-    fn default() -> Self {
-        Self {
-            change_resolution: true,
-            change_output_device: false,
-            taskbar_auto_hide: true,
-            desktop_icons: true,
-            desktop_background: true,
-            minimize_all_windows: true,
-            make_monitor_primary: true,
-            screen_area: area::ScreenArea::default(),
-            single_display: false,
-            boost_performance: true,
-            auto_freeze: false,
-            performance_power_on_ac: false,
-        }
-    }
-}
-
-impl FeatureChoices {
-    /// The software area replaces the driver mode, so only one of them acts.
-    fn uses_area(&self) -> bool {
-        self.change_resolution && self.screen_area.is_active()
-    }
-
-    fn changes_driver_resolution(&self) -> bool {
-        self.change_resolution && !self.screen_area.is_active()
-    }
-
+impl FeatureChoicesExt for FeatureChoices {
     fn toggle_options(&self) -> ToggleOptions {
         ToggleOptions {
             taskbar_auto_hide: self.taskbar_auto_hide,
@@ -208,70 +169,11 @@ impl FeatureChoices {
         }
     }
 
-    /// The monitor whose windows and apps are touched; `None` means all of them.
     fn scope(&self, monitor: Option<&display::Monitor>) -> Option<display::Bounds> {
         monitor
             .filter(|_| self.single_display)
             .map(|monitor| monitor.bounds)
     }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-enum ResolutionProfile {
-    Desktop,
-    Gaming,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-struct PendingResolution {
-    profile: ResolutionProfile,
-    target: Resolution,
-}
-
-impl PendingResolution {
-    const fn desktop(target: Resolution) -> Self {
-        Self {
-            profile: ResolutionProfile::Desktop,
-            target,
-        }
-    }
-
-    const fn gaming(target: Resolution) -> Self {
-        Self {
-            profile: ResolutionProfile::Gaming,
-            target,
-        }
-    }
-
-    const fn for_mode(gaming_mode_active: bool, target: Resolution) -> Self {
-        if gaming_mode_active {
-            Self::gaming(target)
-        } else {
-            Self::desktop(target)
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct DriverRestore {
-    monitor_id: String,
-    mode: display::Mode,
-}
-
-/// One saved game: what to launch and the settings to launch it with.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-struct GameProfile {
-    exe: String,
-    monitor_id: Option<String>,
-    features: FeatureChoices,
-    gaming_resolution: Option<Resolution>,
-    gaming_output_device_id: Option<String>,
-}
-
-/// Shortcuts are remembered by lowercase path: Windows paths ignore case.
-fn shortcut_key(path: &str) -> String {
-    path.trim().to_lowercase()
 }
 
 // ponytail: profiles have no stored name; the exe's file name labels them.
@@ -280,161 +182,6 @@ fn profile_label(profile: &GameProfile, index: usize) -> String {
         || format!("Profile {}", index + 1),
         |stem| stem.to_string_lossy().into_owned(),
     )
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default)]
-struct Settings {
-    #[serde(default = "legacy_settings_version")]
-    settings_version: u8,
-    gaming_mode_active: bool,
-    profiles: Vec<GameProfile>,
-    selected_profile: Option<usize>,
-    // The monitor Gaming Mode acts on, chosen by its stable interface path.
-    gaming_monitor_id: Option<String>,
-    features: FeatureChoices,
-    active_mode_features: Option<FeatureChoices>,
-    taskbar_auto_hide_before_activation: Option<bool>,
-    desktop_resolution: Option<Resolution>,
-    gaming_resolution: Option<Resolution>,
-    gaming_output_device_id: Option<String>,
-    output_before_activation: Option<OutputSnapshot>,
-    // Stable id of the primary monitor Gaming Mode replaced; restored on exit.
-    primary_before_activation: Option<String>,
-    pending_resolution: Option<PendingResolution>,
-    driver_restore: Option<DriverRestore>,
-    #[serde(default, skip_serializing, rename = "pending_resolution_target")]
-    legacy_pending_resolution_target: Option<Resolution>,
-    sounds_enabled: bool,
-    #[serde(skip)]
-    startup_at_login: bool,
-    startup_minimized: bool,
-    // Puts every monitor the Screen resolution card changed back to native on quit.
-    reset_resolution_on_quit: bool,
-    // On: Gaming Mode puts the card's displays back and applies its own
-    // resolution. Off: a display the card changed or saved keeps what the card set.
-    gaming_overrides_screen_resolution: bool,
-    // Keep the existing on-disk key for the shared Freeze and Quit exceptions.
-    quit_keep: Vec<String>,
-    // The game each launcher shortcut led to last time: lowercase .lnk path -> exe.
-    shortcut_games: BTreeMap<String, String>,
-    window_transparency: u8,
-    tray_close_notice_acknowledged: bool,
-}
-
-const fn legacy_settings_version() -> u8 {
-    0
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            settings_version: CURRENT_SETTINGS_VERSION,
-            gaming_mode_active: false,
-            profiles: Vec::new(),
-            selected_profile: None,
-            gaming_monitor_id: None,
-            features: FeatureChoices::default(),
-            active_mode_features: None,
-            taskbar_auto_hide_before_activation: None,
-            desktop_resolution: None,
-            gaming_resolution: None,
-            gaming_output_device_id: None,
-            output_before_activation: None,
-            primary_before_activation: None,
-            pending_resolution: None,
-            driver_restore: None,
-            legacy_pending_resolution_target: None,
-            sounds_enabled: true,
-            startup_at_login: false,
-            startup_minimized: false,
-            reset_resolution_on_quit: true,
-            gaming_overrides_screen_resolution: true,
-            quit_keep: Vec::new(),
-            shortcut_games: BTreeMap::new(),
-            window_transparency: 0,
-            tray_close_notice_acknowledged: false,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default)]
-struct DurableModeState {
-    version: u8,
-    active: bool,
-    active_mode_features: Option<FeatureChoices>,
-    taskbar_auto_hide_before_activation: Option<bool>,
-    output_before_activation: Option<OutputSnapshot>,
-    primary_before_activation: Option<String>,
-    pending_resolution: Option<PendingResolution>,
-    driver_restore: Option<DriverRestore>,
-    #[serde(default, skip_serializing, rename = "pending_resolution_target")]
-    legacy_pending_resolution_target: Option<Resolution>,
-}
-
-impl Default for DurableModeState {
-    fn default() -> Self {
-        Self {
-            version: CURRENT_MODE_STATE_VERSION,
-            active: false,
-            active_mode_features: None,
-            taskbar_auto_hide_before_activation: None,
-            output_before_activation: None,
-            primary_before_activation: None,
-            pending_resolution: None,
-            driver_restore: None,
-            legacy_pending_resolution_target: None,
-        }
-    }
-}
-
-impl DurableModeState {
-    fn from_settings(settings: &Settings) -> Self {
-        Self {
-            version: CURRENT_MODE_STATE_VERSION,
-            active: settings.gaming_mode_active,
-            active_mode_features: settings.active_mode_features.clone(),
-            taskbar_auto_hide_before_activation: settings.taskbar_auto_hide_before_activation,
-            output_before_activation: settings.output_before_activation.clone(),
-            primary_before_activation: settings.primary_before_activation.clone(),
-            pending_resolution: settings.pending_resolution,
-            driver_restore: settings.driver_restore.clone(),
-            legacy_pending_resolution_target: None,
-        }
-    }
-
-    fn apply_to_settings(&self, settings: &mut Settings) {
-        settings.gaming_mode_active = self.active;
-        settings.active_mode_features = self.active_mode_features.clone();
-        settings.taskbar_auto_hide_before_activation = self.taskbar_auto_hide_before_activation;
-        settings.output_before_activation = self.output_before_activation.clone();
-        settings.primary_before_activation = self.primary_before_activation.clone();
-        settings.pending_resolution = self.pending_resolution;
-        settings.driver_restore = self.driver_restore.clone();
-        settings.legacy_pending_resolution_target = None;
-    }
-}
-
-fn migrate_durable_mode_state(state: &mut DurableModeState) -> Result<bool, String> {
-    if state.version == 1 {
-        state.pending_resolution = state.pending_resolution.or_else(|| {
-            state
-                .legacy_pending_resolution_target
-                .map(|target| PendingResolution::for_mode(state.active, target))
-        });
-        state.legacy_pending_resolution_target = None;
-        state.version = CURRENT_MODE_STATE_VERSION;
-        Ok(true)
-    } else if state.version == CURRENT_MODE_STATE_VERSION {
-        Ok(false)
-    } else {
-        Err(format!(
-            "The saved mode-state version {} is unsupported.",
-            state.version
-        ))
-    }
 }
 
 /// A small crash-recovery file next to the mode state; its directory is created.
@@ -510,20 +257,19 @@ fn load_durable_mode_state_at(path: &Path) -> Result<Option<(DurableModeState, b
             ));
         }
     };
-    let mut state: DurableModeState = match ron::from_str(&serialized) {
-        Ok(state) => state,
-        Err(error) => {
+    match decode_mode_state(&serialized) {
+        Ok(loaded) => Ok(Some(loaded)),
+        Err(ModeStateError::Corrupt(error)) => {
             let bad = bgd_logic::quarantine_path(path);
             let _ = fs::rename(path, &bad);
-            return Err(format!(
+            Err(format!(
                 "Could not decode the saved mode state {} (kept as {}): {error}",
                 path.display(),
                 bad.display()
-            ));
+            ))
         }
-    };
-    let needs_persist = migrate_durable_mode_state(&mut state)?;
-    Ok(Some((state, needs_persist)))
+        Err(ModeStateError::Unsupported(error)) => Err(error),
+    }
 }
 
 fn save_durable_mode_state(state: &DurableModeState) -> Result<(), String> {
@@ -536,8 +282,7 @@ fn save_durable_mode_state_at(
     temporary_path: &Path,
     state: &DurableModeState,
 ) -> Result<(), String> {
-    let serialized = ron::to_string(state)
-        .map_err(|error| format!("Could not encode the mode recovery state: {error}"))?;
+    let serialized = encode_mode_state(state)?;
     write_recovery_at(path, temporary_path, &serialized)
 }
 
@@ -590,41 +335,6 @@ fn write_recovery_at(path: &Path, temporary_path: &Path, contents: &str) -> Resu
 
 fn wide_path(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
-}
-
-fn migrate_settings(settings: &mut Settings, legacy_taskbar_auto_hide: bool) {
-    if settings.settings_version >= CURRENT_SETTINGS_VERSION {
-        return;
-    }
-
-    if settings.settings_version == 0 {
-        // Before the app owned its mode state, taskbar auto-hide was the source
-        // of truth. Consult it exactly once while migrating so an in-progress
-        // Gaming session remains recoverable after upgrading.
-        settings.gaming_mode_active = legacy_taskbar_auto_hide;
-        if settings.gaming_mode_active {
-            if settings.active_mode_features.is_none() {
-                settings.active_mode_features = Some(settings.features.clone());
-            }
-            if settings.features.taskbar_auto_hide {
-                // The legacy app always restored auto-hide to off.
-                settings.taskbar_auto_hide_before_activation = Some(false);
-            }
-        } else {
-            settings.active_mode_features = None;
-            settings.taskbar_auto_hide_before_activation = None;
-        }
-    }
-
-    if settings.settings_version < 2 {
-        settings.pending_resolution = settings.pending_resolution.or_else(|| {
-            settings
-                .legacy_pending_resolution_target
-                .map(|target| PendingResolution::for_mode(settings.gaming_mode_active, target))
-        });
-        settings.legacy_pending_resolution_target = None;
-    }
-    settings.settings_version = CURRENT_SETTINGS_VERSION;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1104,11 +814,25 @@ impl GuiApp {
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         configure_context(&creation_context.egui_ctx);
 
-        let mut settings: Settings = creation_context
+        let stored = creation_context
             .storage
-            .and_then(|storage| eframe::get_value(storage, STORAGE_KEY))
-            .unwrap_or_default();
+            .and_then(|storage| storage.get_string(STORAGE_KEY));
+        let loaded = bgd_logic::settings::decode_settings(stored.as_deref());
+        let mut settings = loaded.settings;
         let mut errors = Vec::new();
+        if let (Some(error), Some(text)) = (loaded.corrupt, stored) {
+            // The next save overwrites the store, so keep the unreadable copy.
+            let kept = recovery_file(CORRUPT_SETTINGS_FILE)
+                .filter(|path| fs::write(path, &text).is_ok())
+                .map_or_else(String::new, |path| {
+                    format!(" A copy is in {}.", path.display())
+                });
+            let message = format!(
+                "Saved settings could not be read and were reset to the defaults ({error}).{kept}"
+            );
+            crate::journal::error(&message);
+            errors.push(message);
+        }
         if settings.settings_version < CURRENT_SETTINGS_VERSION {
             migrate_settings(&mut settings, app::taskbar_auto_hide_enabled());
         }
@@ -4996,6 +4720,10 @@ fn color_with_alpha(color: Color32, alpha: u8) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bgd_logic::{
+        model::OutputSnapshot,
+        settings::{CURRENT_MODE_STATE_VERSION, migrate_durable_mode_state},
+    };
     use eframe::Storage as _;
 
     #[derive(Default)]

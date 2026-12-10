@@ -19,12 +19,7 @@ pub(crate) struct OutputDevice {
     pub name: String,
 }
 
-#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
-pub(crate) struct OutputSnapshot {
-    pub console: String,
-    pub multimedia: String,
-    pub communications: String,
-}
+pub(crate) use bgd_logic::model::OutputSnapshot;
 
 struct ComApartment(bool);
 

@@ -9,7 +9,6 @@ use std::{
     thread,
 };
 
-use serde::{Deserialize, Serialize};
 use windows::{
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
@@ -30,116 +29,12 @@ use windows::{
 };
 
 use crate::display::Bounds;
+pub(crate) use bgd_logic::model::{MIN_SIZE, Placement, ScreenArea};
 
 const WORK_AREA_FILE: &str = "work-area.txt";
 const TASKBAR_FILE: &str = "taskbar.txt";
 /// How often the taskbar is checked; Explorer may move it back on its own.
 const FOLLOW_MS: u32 = 500;
-/// Keeps a dragged area from collapsing to nothing.
-pub(crate) const MIN_SIZE: u32 = 320;
-
-/// Where the smaller picture sits on the monitor.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub(crate) enum Placement {
-    /// No emulation: the display driver decides, as with any resolution change.
-    #[default]
-    Driver,
-    Center,
-    Top,
-    Custom,
-}
-
-impl Placement {
-    pub(crate) const ALL: [Self; 4] = [Self::Driver, Self::Center, Self::Top, Self::Custom];
-
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Driver => "Driver",
-            Self::Center => "Centered",
-            Self::Top => "Top",
-            Self::Custom => "Custom",
-        }
-    }
-}
-
-/// The rectangle a game gets on its monitor, relative to the monitor's top-left.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(default)]
-pub(crate) struct ScreenArea {
-    pub placement: Placement,
-    /// 0 means "not chosen yet": the whole monitor.
-    pub width: u32,
-    pub height: u32,
-    /// Only `Placement::Custom` uses the offset.
-    pub x: i32,
-    pub y: i32,
-}
-
-impl Default for ScreenArea {
-    fn default() -> Self {
-        Self {
-            placement: Placement::Driver,
-            width: 0,
-            height: 0,
-            x: 0,
-            y: 0,
-        }
-    }
-}
-
-impl ScreenArea {
-    pub(crate) fn is_active(&self) -> bool {
-        self.placement != Placement::Driver
-    }
-
-    /// Switches placement without making the picture jump: a first area starts at
-    /// `preferred`, and Custom starts where the preset had put it.
-    pub(crate) fn select(&mut self, placement: Placement, monitor: Bounds, preferred: (u32, u32)) {
-        if self.width == 0 || self.height == 0 {
-            (self.width, self.height) = preferred;
-        }
-        if placement == Placement::Custom && self.placement != Placement::Custom {
-            (self.x, self.y) = self.offset_on(monitor);
-        }
-        self.placement = placement;
-    }
-
-    /// The size on this monitor, never larger than it.
-    pub(crate) fn size_on(&self, monitor: Bounds) -> (u32, u32) {
-        let fit = |size: u32, limit: u32| match size {
-            0 => limit,
-            size => size.max(MIN_SIZE).min(limit),
-        };
-        (
-            fit(self.width, monitor.width),
-            fit(self.height, monitor.height),
-        )
-    }
-
-    /// The offset inside the monitor that this placement resolves to.
-    pub(crate) fn offset_on(&self, monitor: Bounds) -> (i32, i32) {
-        let (width, height) = self.size_on(monitor);
-        let free_x = (monitor.width - width) as i32;
-        let free_y = (monitor.height - height) as i32;
-        match self.placement {
-            Placement::Custom => (self.x.clamp(0, free_x), self.y.clamp(0, free_y)),
-            Placement::Top => (free_x / 2, 0),
-            Placement::Driver | Placement::Center => (free_x / 2, free_y / 2),
-        }
-    }
-
-    /// The area in virtual-desktop coordinates.
-    pub(crate) fn bounds(&self, monitor: Bounds) -> Bounds {
-        let (width, height) = self.size_on(monitor);
-        let (x, y) = self.offset_on(monitor);
-        Bounds {
-            x: monitor.x + x,
-            y: monitor.y + y,
-            width,
-            height,
-        }
-    }
-}
 
 /// The strips of the monitor that the area leaves uncovered.
 fn mask_rects(monitor: Bounds, area: Bounds) -> Vec<Bounds> {
@@ -630,35 +525,23 @@ fn rect_of(bounds: Bounds) -> RECT {
     }
 }
 
-/// One `left top right bottom` line per work area.
+/// One `left top right bottom` line per rectangle; see `bgd_logic::records`.
 fn record_of(rects: &[RECT]) -> String {
-    rects
+    let rects: Vec<_> = rects
         .iter()
-        .map(|rect| {
-            format!(
-                "{} {} {} {}\n",
-                rect.left, rect.top, rect.right, rect.bottom
-            )
-        })
-        .collect()
+        .map(|rect| [rect.left, rect.top, rect.right, rect.bottom])
+        .collect();
+    bgd_logic::records::format_rects(&rects)
 }
 
 fn parse_records(text: &str) -> Vec<RECT> {
-    text.lines()
-        .filter_map(|line| {
-            let numbers: Vec<i32> = line
-                .split_whitespace()
-                .filter_map(|number| number.parse().ok())
-                .collect();
-            match numbers[..] {
-                [left, top, right, bottom] => Some(RECT {
-                    left,
-                    top,
-                    right,
-                    bottom,
-                }),
-                _ => None,
-            }
+    bgd_logic::records::parse_rects(text)
+        .into_iter()
+        .map(|[left, top, right, bottom]| RECT {
+            left,
+            top,
+            right,
+            bottom,
         })
         .collect()
 }
