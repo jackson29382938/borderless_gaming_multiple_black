@@ -9,7 +9,6 @@ use std::{
     thread,
 };
 
-use serde::{Deserialize, Serialize};
 use windows::{
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
@@ -21,125 +20,22 @@ use windows::{
         UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW,
             GetMessageW, GetWindowRect, IDC_ARROW, LoadCursorW, MSG, PostThreadMessageW,
-            RegisterClassW, SPI_SETWORKAREA, SPIF_SENDCHANGE, SWP_NOACTIVATE, SWP_NOZORDER,
-            SetTimer, SetWindowPos, SystemParametersInfoW, WM_QUIT, WM_TIMER, WNDCLASSW,
-            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+            RegisterClassW, SPI_SETWORKAREA, SPIF_SENDCHANGE, SW_HIDE, SW_SHOWNOACTIVATE,
+            SWP_NOACTIVATE, SWP_NOZORDER, SetTimer, SetWindowPos, ShowWindow,
+            SystemParametersInfoW, WM_QUIT, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
         },
     },
     core::w,
 };
 
 use crate::display::Bounds;
+pub(crate) use bgd_logic::model::{MIN_SIZE, Placement, ScreenArea};
 
 const WORK_AREA_FILE: &str = "work-area.txt";
 const TASKBAR_FILE: &str = "taskbar.txt";
 /// How often the taskbar is checked; Explorer may move it back on its own.
 const FOLLOW_MS: u32 = 500;
-/// Keeps a dragged area from collapsing to nothing.
-pub(crate) const MIN_SIZE: u32 = 320;
-
-/// Where the smaller picture sits on the monitor.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub(crate) enum Placement {
-    /// No emulation: the display driver decides, as with any resolution change.
-    #[default]
-    Driver,
-    Center,
-    Top,
-    Custom,
-}
-
-impl Placement {
-    pub(crate) const ALL: [Self; 4] = [Self::Driver, Self::Center, Self::Top, Self::Custom];
-
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Driver => "Driver",
-            Self::Center => "Centered",
-            Self::Top => "Top",
-            Self::Custom => "Custom",
-        }
-    }
-}
-
-/// The rectangle a game gets on its monitor, relative to the monitor's top-left.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(default)]
-pub(crate) struct ScreenArea {
-    pub placement: Placement,
-    /// 0 means "not chosen yet": the whole monitor.
-    pub width: u32,
-    pub height: u32,
-    /// Only `Placement::Custom` uses the offset.
-    pub x: i32,
-    pub y: i32,
-}
-
-impl Default for ScreenArea {
-    fn default() -> Self {
-        Self {
-            placement: Placement::Driver,
-            width: 0,
-            height: 0,
-            x: 0,
-            y: 0,
-        }
-    }
-}
-
-impl ScreenArea {
-    pub(crate) fn is_active(&self) -> bool {
-        self.placement != Placement::Driver
-    }
-
-    /// Switches placement without making the picture jump: a first area starts at
-    /// `preferred`, and Custom starts where the preset had put it.
-    pub(crate) fn select(&mut self, placement: Placement, monitor: Bounds, preferred: (u32, u32)) {
-        if self.width == 0 || self.height == 0 {
-            (self.width, self.height) = preferred;
-        }
-        if placement == Placement::Custom && self.placement != Placement::Custom {
-            (self.x, self.y) = self.offset_on(monitor);
-        }
-        self.placement = placement;
-    }
-
-    /// The size on this monitor, never larger than it.
-    pub(crate) fn size_on(&self, monitor: Bounds) -> (u32, u32) {
-        let fit = |size: u32, limit: u32| match size {
-            0 => limit,
-            size => size.max(MIN_SIZE).min(limit),
-        };
-        (
-            fit(self.width, monitor.width),
-            fit(self.height, monitor.height),
-        )
-    }
-
-    /// The offset inside the monitor that this placement resolves to.
-    pub(crate) fn offset_on(&self, monitor: Bounds) -> (i32, i32) {
-        let (width, height) = self.size_on(monitor);
-        let free_x = (monitor.width - width) as i32;
-        let free_y = (monitor.height - height) as i32;
-        match self.placement {
-            Placement::Custom => (self.x.clamp(0, free_x), self.y.clamp(0, free_y)),
-            Placement::Top => (free_x / 2, 0),
-            Placement::Driver | Placement::Center => (free_x / 2, free_y / 2),
-        }
-    }
-
-    /// The area in virtual-desktop coordinates.
-    pub(crate) fn bounds(&self, monitor: Bounds) -> Bounds {
-        let (width, height) = self.size_on(monitor);
-        let (x, y) = self.offset_on(monitor);
-        Bounds {
-            x: monitor.x + x,
-            y: monitor.y + y,
-            width,
-            height,
-        }
-    }
-}
 
 /// The strips of the monitor that the area leaves uncovered.
 fn mask_rects(monitor: Bounds, area: Bounds) -> Vec<Bounds> {
@@ -361,10 +257,28 @@ fn run_masks(
             original: None,
         };
         SetTimer(None, 0, FOLLOW_MS, None);
+        let mut shown = true;
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
             if message.message == WM_TIMER {
-                follower.follow();
+                // A monitor unplugged, moved or rescaled during Gaming Mode would
+                // leave topmost black covers over the wrong pixels. Explorer lays
+                // its taskbars out again itself after a display change.
+                let actual = monitor_info_near(follower.monitor).map(|info| info.rcMonitor);
+                if let Some(show) = bgd_logic::cover_visibility(
+                    as_logic_rect(follower.monitor),
+                    actual.map(as_logic_rect),
+                    shown,
+                ) {
+                    shown = show;
+                    let command = if show { SW_SHOWNOACTIVATE } else { SW_HIDE };
+                    for &window in &windows {
+                        let _ = ShowWindow(window, command);
+                    }
+                }
+                if shown {
+                    follower.follow();
+                }
             } else {
                 DispatchMessageW(&message);
             }
@@ -421,10 +335,15 @@ impl Follower {
         let Some(original) = self.original.take() else {
             return;
         };
-        if let Some((window, _)) = taskbar_on(self.monitor) {
+        let found = taskbar_on(self.monitor);
+        if let Some((window, _)) = found {
             move_to(window, original);
         }
-        forget(original);
+        // A missing window means Explorer is not back yet. The disk record stays
+        // so the next start can still put the taskbar back.
+        if !taskbar_record_survives(true, found.is_some()) {
+            forget(original);
+        }
     }
 }
 
@@ -447,7 +366,10 @@ fn taskbar_on(monitor: RECT) -> Option<(HWND, RECT)> {
             let mut rect = RECT::default();
             // SAFETY: the pointer refers to a local that outlives the call.
             unsafe { GetWindowRect(window, &mut rect) }.ok()?;
-            let (x, y) = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+            let (x, y) = (
+                bgd_logic::midpoint(rect.left, rect.right),
+                bgd_logic::midpoint(rect.top, rect.bottom),
+            );
             let inside = (monitor.left..monitor.right).contains(&x)
                 && (monitor.top..monitor.bottom).contains(&y);
             inside.then_some((window, rect))
@@ -473,29 +395,31 @@ fn move_to(window: HWND, rect: RECT) {
 /// Where a taskbar that sits flush against an edge of `monitor` goes so it sits
 /// against the same edge of `area`, and the work area left once it is there.
 /// `None` when the taskbar floats free of the monitor's edges.
-fn dock_in_area(taskbar: RECT, monitor: RECT, area: RECT) -> Option<(RECT, RECT)> {
-    let (width, height) = (taskbar.right - taskbar.left, taskbar.bottom - taskbar.top);
-    let (mut docked, mut work) = (area, area);
-    if width >= height {
-        if taskbar.bottom == monitor.bottom {
-            docked.top = area.bottom - height;
-            work.bottom = docked.top;
-        } else if taskbar.top == monitor.top {
-            docked.bottom = area.top + height;
-            work.top = docked.bottom;
-        } else {
-            return None;
-        }
-    } else if taskbar.left == monitor.left {
-        docked.right = area.left + width;
-        work.left = docked.right;
-    } else if taskbar.right == monitor.right {
-        docked.left = area.right - width;
-        work.right = docked.left;
-    } else {
-        return None;
+fn as_logic_rect(rect: RECT) -> bgd_logic::Rect {
+    bgd_logic::Rect {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
     }
-    Some((docked, work))
+}
+
+fn from_logic_rect(rect: bgd_logic::Rect) -> RECT {
+    RECT {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    }
+}
+
+fn dock_in_area(taskbar: RECT, monitor: RECT, area: RECT) -> Option<(RECT, RECT)> {
+    bgd_logic::dock_in_area(
+        as_logic_rect(taskbar),
+        as_logic_rect(monitor),
+        as_logic_rect(area),
+    )
+    .map(|(docked, work)| (from_logic_rect(docked), from_logic_rect(work)))
 }
 
 fn moved_taskbars() -> std::sync::MutexGuard<'static, Vec<RECT>> {
@@ -539,17 +463,31 @@ fn restore_recorded_taskbars() {
     let Ok(text) = fs::read_to_string(&path) else {
         return;
     };
+    let mut retry = Vec::new();
     for original in parse_records(&text) {
         let Some(info) = monitor_info_near(original) else {
             continue;
         };
-        if dock_in_area(original, info.rcMonitor, info.rcMonitor).is_some()
-            && let Some((window, _)) = taskbar_on(info.rcMonitor)
-        {
+        let fits = dock_in_area(original, info.rcMonitor, info.rcMonitor).is_some();
+        let window = fits.then(|| taskbar_on(info.rcMonitor)).flatten();
+        if let Some((window, _)) = window {
             move_to(window, original);
         }
+        if taskbar_record_survives(fits, window.is_some()) {
+            retry.push(original);
+        }
     }
-    let _ = fs::remove_file(path);
+    if retry.is_empty() {
+        let _ = fs::remove_file(path);
+    } else {
+        let _ = fs::write(path, record_of(&retry));
+    }
+}
+
+/// Keep the record when the taskbar still belongs on a monitor edge but its
+/// window is not there yet. A record that no longer fits an edge is dropped.
+fn taskbar_record_survives(fits_edge: bool, window_found: bool) -> bool {
+    bgd_logic::taskbar_record_survives(fits_edge, window_found)
 }
 
 /// The work area of the monitor that holds `area`.
@@ -606,35 +544,23 @@ fn rect_of(bounds: Bounds) -> RECT {
     }
 }
 
-/// One `left top right bottom` line per work area.
+/// One `left top right bottom` line per rectangle; see `bgd_logic::records`.
 fn record_of(rects: &[RECT]) -> String {
-    rects
+    let rects: Vec<_> = rects
         .iter()
-        .map(|rect| {
-            format!(
-                "{} {} {} {}\n",
-                rect.left, rect.top, rect.right, rect.bottom
-            )
-        })
-        .collect()
+        .map(|rect| [rect.left, rect.top, rect.right, rect.bottom])
+        .collect();
+    bgd_logic::records::format_rects(&rects)
 }
 
 fn parse_records(text: &str) -> Vec<RECT> {
-    text.lines()
-        .filter_map(|line| {
-            let numbers: Vec<i32> = line
-                .split_whitespace()
-                .filter_map(|number| number.parse().ok())
-                .collect();
-            match numbers[..] {
-                [left, top, right, bottom] => Some(RECT {
-                    left,
-                    top,
-                    right,
-                    bottom,
-                }),
-                _ => None,
-            }
+    bgd_logic::records::parse_rects(text)
+        .into_iter()
+        .map(|[left, top, right, bottom]| RECT {
+            left,
+            top,
+            right,
+            bottom,
         })
         .collect()
 }
@@ -751,6 +677,13 @@ mod tests {
         let monitor = rect(0, 0, 1920, 1080);
         assert!(dock_in_area(rect(100, 900, 1800, 1000), monitor, monitor).is_none());
         assert!(dock_in_area(rect(0, 1032, 1920, 1080), monitor, monitor).is_some());
+    }
+
+    #[test]
+    fn a_taskbar_record_waits_until_its_window_is_back() {
+        assert!(taskbar_record_survives(true, false));
+        assert!(!taskbar_record_survives(true, true));
+        assert!(!taskbar_record_survives(false, false));
     }
 
     #[test]

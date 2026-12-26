@@ -1,8 +1,13 @@
-#[cfg(target_os = "windows")]
 fn main() {
     let icon = "assets/app.ico";
 
     println!("cargo:rerun-if-changed={icon}");
+
+    // `cfg(target_os)` here is the host that compiles this script, so a Linux
+    // cross build would otherwise skip the icon and version resource.
+    if std::env::var("CARGO_CFG_TARGET_OS").ok().as_deref() != Some("windows") {
+        return;
+    }
 
     let mut res = winres::WindowsResource::new();
     res.set_icon(icon);
@@ -17,7 +22,12 @@ fn main() {
 
     res.compile()
         .expect("Windows resource compilation should succeed");
-}
 
-#[cfg(not(target_os = "windows"))]
-fn main() {}
+    // GNU ld drops a static library that has no referenced symbols, which is
+    // exactly what the compiled resource archive is. MSVC keeps it.
+    if std::env::var("CARGO_CFG_TARGET_ENV").ok().as_deref() == Some("gnu") {
+        println!("cargo:rustc-link-arg=-Wl,--whole-archive");
+        println!("cargo:rustc-link-arg=-lresource");
+        println!("cargo:rustc-link-arg=-Wl,--no-whole-archive");
+    }
+}

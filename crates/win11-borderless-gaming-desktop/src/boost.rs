@@ -576,10 +576,7 @@ pub(crate) fn close_others(
 
 /// Ends each app that may be ended, and returns how many went and the titles of
 /// those still running. `end` says whether one process is gone.
-fn force_close(
-    stuck: &[&Target],
-    end: impl Fn(ProcessIdentity) -> bool,
-) -> (usize, Vec<String>) {
+fn force_close(stuck: &[&Target], end: impl Fn(ProcessIdentity) -> bool) -> (usize, Vec<String>) {
     let (mut forced, mut left) = (0, Vec::new());
     for app in stuck {
         if app.kind != Kind::Folder && end(app.process) {
@@ -645,9 +642,8 @@ pub(crate) struct MemoryReport {
 /// standby list or the page file, and a program fetches back what it still uses.
 /// Launchers, voice chat, overlays, Windows itself and the game are left alone.
 ///
-/// ponytail: the standby list itself is not purged; that needs administrator
-/// rights and can slow the game's own loading. It runs on the calling thread, a
-/// fraction of a second for a typical desktop.
+/// The standby list itself is not purged; that needs administrator rights and
+/// can slow the game's own loading. The window calls this from a worker thread.
 pub(crate) fn free_memory(
     session: &Session,
     keep: &[String],
@@ -844,19 +840,11 @@ fn record(frozen: &[(u32, u64)]) -> Result<(), String> {
 }
 
 fn format(frozen: &[(u32, u64)]) -> String {
-    frozen
-        .iter()
-        .map(|(pid, stamp)| format!("{pid} {stamp}\n"))
-        .collect()
+    bgd_logic::records::format_frozen(frozen)
 }
 
 fn parse(text: &str) -> Vec<(u32, u64)> {
-    text.lines()
-        .filter_map(|line| {
-            let (pid, stamp) = line.split_once(' ')?;
-            Some((pid.parse().ok()?, stamp.parse().ok()?))
-        })
-        .collect()
+    bgd_logic::records::parse_frozen(text)
 }
 
 #[cfg(test)]

@@ -9,6 +9,7 @@ mod display;
 mod game;
 mod gui;
 mod hotkey;
+mod journal;
 mod layout;
 mod perf;
 mod sound;
@@ -71,16 +72,23 @@ fn show_startup_error(error: &dyn std::fmt::Display) {
     };
 }
 
-/// A panic in the release build aborts without running `on_exit`. Undo what the
-/// recovery files record before the abort, as the next start would. Only the
-/// first instance installs it, so a second one can never undo the first's work.
+/// A panic in the release build aborts without running `on_exit`; in a debug
+/// build a panic on the UI thread unwinds out of eframe, also without it. Undo
+/// what the recovery files record first, as the next start would, so frozen
+/// apps are not left suspended. Only the first instance installs it, so a
+/// second one can never undo the first's work.
 fn install_crash_recovery() {
-    if !cfg!(panic = "abort") {
-        return;
-    }
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         previous(info);
+        let thread = std::thread::current();
+        journal::error(&format!(
+            "panic on thread {}: {info}",
+            thread.name().unwrap_or("unnamed")
+        ));
+        if !bgd_logic::panic_should_restore(cfg!(panic = "abort"), thread.name() == Some("main")) {
+            return;
+        }
         let _ = boost::resume_all();
         let _ = perf::release();
         area::restore_recorded();

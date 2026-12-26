@@ -25,6 +25,9 @@
     <a href="https://github.com/syl20bnr/win11-borderless-gaming-desktop/blob/main/LICENSE">
       <img src="https://img.shields.io/badge/license-GPL--3.0-4ADE80?style=flat-square" alt="GPL-3.0 license">
     </a>
+    <a href="https://github.com/syl20bnr/win11-borderless-gaming-desktop/actions/workflows/ci.yml">
+      <img src="https://github.com/syl20bnr/win11-borderless-gaming-desktop/actions/workflows/ci.yml/badge.svg" alt="Windows CI">
+    </a>
   </p>
 </div>
 
@@ -122,7 +125,17 @@ you press **Restore desktop mode** yourself.
 To leave Gaming Mode while the game is still running, press **Ctrl+Alt+G** from
 anywhere (it works over a fullscreen game), or use the tray icon. The shortcut
 is shown on the button and is only held while Gaming Mode is on; if another app
-already owns it, the button and the tray still work.
+already owns it, the app says so, and the button and the tray still work.
+
+The restore hotkey can be changed under **Application behavior → Restore
+hotkey**: Ctrl, Alt or Win (Shift optional) plus a letter, a digit or F1–F24,
+for example `Ctrl+Shift+F12`. A combination another app already owns is reported
+as soon as you enter it.
+
+Optionally (off by default), **The hotkey also starts Gaming Mode with the
+selected game** makes the same combination switch into Gaming Mode from Desktop
+Mode, with the game last selected in the window or the tray. The hotkey is then
+held all the time, not only during Gaming Mode.
 
 The primary-display switch only happens when the chosen monitor is not already
 primary. It is checked with Windows before it is applied, keeps the monitors'
@@ -205,8 +218,9 @@ maximum (native) resolution in the picker; nothing changes until you press
 where it was, how big, whether it was maximized, and the order they were
 stacked. Desktop Mode puts each one back that way, and a window that was already
 minimized stays minimized. Windows you opened during the game stay where they
-are, and the layout is kept in memory only, so it is lost if the app restarts
-while a mode is on. The app's own window is left alone.
+are. The layout is also saved to disk, so a crash or restart during Gaming Mode
+still brings the windows back. A window is only touched if it still belongs to
+the same process. The app's own window is left alone.
 
 ### Freeze or quit other apps
 
@@ -274,9 +288,11 @@ game's control.
 
 - Closing the window or pressing `Alt+F4` hides the app in the system tray.
 - The app has its own taskbar button and also floats free; a normal Windows minimize minimizes to the taskbar.
+- Hovering the tray icon shows the mode and, when it is held, the restore hotkey.
 - Left- or right-clicking the tray icon opens a menu: **Open**, every saved game
-  (click one to select that profile and start Gaming Mode; they are disabled
-  while Gaming Mode is on), the mode switch, **Activate without resolution**,
+  as "Gaming Mode for ⟨game⟩" with a check mark on the selected one (click one to
+  select that profile and start Gaming Mode; they are disabled while Gaming Mode
+  is on), the mode switch (showing the restore hotkey in Gaming Mode), **Activate without resolution**,
   **Show taskbar** (Gaming Mode only: turns auto-hide off so you can use the
   taskbar, and back on when pressed again or when Desktop Mode returns), and
   **Quit**. The same **Show taskbar** button sits under the mode button.
@@ -284,8 +300,37 @@ game's control.
 - Only one instance runs; launching it again brings the existing window forward.
 
 > [!TIP]
-> **Quit** closes the app without changing modes. Restore Desktop Mode first if
-> you want your everyday setup back.
+> **Quit** in the tray restores Desktop Mode first, then closes the app. If the
+> restore fails, the app stays open so you can read the error and retry. A Quit
+> picked while **Freeze**, **Quit other apps** or **Free up memory** is running
+> happens as soon as that finishes.
+
+### Where settings are saved
+
+There is no separate config file to edit. Every choice in the window is the
+configuration, and it is saved on its own.
+
+On Windows the files live in:
+
+```text
+%APPDATA%\win11-borderless-gaming-desktop\data\
+```
+
+| File | What it holds |
+| --- | --- |
+| `app.ron` | Profiles, the selected game, Gaming options, the Keep open list, shortcut memory, sounds, startup and transparency |
+| `mode-state.ron` | The mode that is on, so a crash can still be restored |
+| `work-area.txt`, `taskbar.txt` | Screen-area recovery, removed once those are put back |
+| `suspended.txt` | Apps frozen by Freeze, so they can be resumed after a crash |
+| `game_priority.txt`, `power_plan.txt` | CPU priority and power-plan recovery |
+| `switching.txt` | Present only while a mode switch is running, so a crash can finish restoring the desktop |
+| `window-frame.txt` | The game window's previous frame, so Desktop Mode can put it back after a restart |
+| `window-layout.txt` | Windows minimized by Gaming Mode, so they come back after a crash or restart |
+| `gui-settings.bad.ron`, `*.bad` | Copies of a settings, mode-state or power-plan file that could not be read, kept for bug reports |
+| `app.log` | JSON lines for bug reports. When it passes 256 KiB it is renamed to `app.log.1` |
+
+Deleting `app.ron` starts over with the defaults. Leave the recovery files
+alone while the app is running; the next start uses them to undo a crash.
 
 ## Build it yourself
 
@@ -326,12 +371,31 @@ cargo xtask assets
 Run the tests and repository checks before sending your build into ranked:
 
 ```powershell
+cargo test -p bgd-logic
 cargo test --workspace
 cargo xtask check all
 ```
 
+`cargo test -p bgd-logic` does not need Windows. It covers the mode-switch
+steps, process family, monitor fallback, taskbar geometry, frame records, the
+log file, the saved settings and `mode-state.ron` (versions, migrations and
+corrupt files), every crash-recovery text file (`work-area.txt`, `taskbar.txt`,
+`suspended.txt`, `game_priority.txt`, `power_plan.txt`, `window-layout.txt`),
+hotkey parsing, the Gaming Mode boost loop (when the game counts as quit,
+auto-freeze, the power plan), and launcher hand-off and window placement, which
+run against a scripted fake desktop (`bgd_logic::desktop`) instead of Win32.
+
+Before a release, run the manual Windows 11 checklist in
+[docs/TESTING.md](docs/TESTING.md). Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+
+On Linux the Windows unit tests also run under Wine after a cross build:
+`cargo test --target x86_64-pc-windows-gnu -p win11-borderless-gaming-desktop --no-run`,
+then run the printed test exe with `wine`. Two tests need a real Windows
+session (the active power plan and a process's parent) and fail under Wine.
+
 `cargo xtask check all` covers formatting, strict Clippy, dependency auditing,
-and typo checks.
+and typo checks. GitHub Actions runs build, Clippy and tests on `windows-latest`
+for every push and pull request.
 
 ### License
 

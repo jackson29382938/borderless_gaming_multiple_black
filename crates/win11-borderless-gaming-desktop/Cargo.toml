@@ -22,6 +22,7 @@ include = [
 ]
 
 [dependencies]
+bgd-logic = { path = "../bgd-logic" }
 eframe = { version = "0.35.0", default-features = false, features = [
     "glow",
     "persistence",

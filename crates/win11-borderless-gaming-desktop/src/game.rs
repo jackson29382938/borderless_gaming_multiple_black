@@ -63,6 +63,8 @@ use windows::{
     core::{BOOL, Interface, PCWSTR, PWSTR},
 };
 
+use bgd_logic::desktop;
+
 use crate::{
     boost::{GpuMeter, gpu_load},
     display::Bounds,
@@ -140,7 +142,13 @@ impl Session {
     pub(crate) fn resolve(&self) -> GameProcesses {
         let own = unsafe { GetCurrentProcessId() };
         let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
-        let processes = processes();
+        // An empty Toolhelp snapshot is a failed read, not an empty machine.
+        // Forgetting `known` here would drop the game until the next good read.
+        let Some(processes) = verified_process_list(processes()) else {
+            let snapshot = known.clone();
+            drop(known);
+            return self.remembered(&snapshot);
+        };
         let job_pids = self.job.as_ref().and_then(|job| job.process_ids());
         let mut family = HashMap::new();
         for &(pid, _, ref name) in &processes {
@@ -191,33 +199,7 @@ impl Session {
         expand_children(&mut family, &processes, ProcessIdentity::read);
         *known = family.values().copied().collect();
 
-        let window_owner = top_level_windows()
-            .into_iter()
-            .filter(|window| {
-                family.contains_key(&window.pid)
-                    && is_app_window(window.hwnd)
-                    && !window_title(window.hwnd).is_empty()
-                    && window.area > 0
-            })
-            .filter(|window| {
-                self.handoff.is_none()
-                    || !self.exe.as_deref().is_some_and(|exe| {
-                        process_path(window.pid).is_some_and(|path| same_path(&path, exe))
-                    })
-            })
-            .max_by_key(|window| {
-                let path = process_path(window.pid);
-                let exact = |exe: Option<&Path>| {
-                    exe.is_some_and(|exe| path.as_deref().is_some_and(|path| same_path(path, exe)))
-                };
-                (
-                    exact(self.manual_exe.as_deref()),
-                    exact(self.handoff.as_deref()),
-                    window.area,
-                )
-            })
-            .and_then(|window| family.get(&window.pid).copied())
-            .filter(|identity| ProcessIdentity::read(identity.pid) == Some(*identity));
+        let window_owner = self.owner_of(&family);
 
         // Protect verified ancestors (for example a store launcher), without
         // treating everything that launcher ever started as part of this game.
@@ -251,21 +233,57 @@ impl Session {
             window_owner,
         }
     }
+
+    /// The last verified set, used when a process snapshot cannot be read.
+    fn remembered(&self, known: &HashSet<ProcessIdentity>) -> GameProcesses {
+        let family: HashMap<u32, ProcessIdentity> = known
+            .iter()
+            .copied()
+            .map(|identity| (identity.pid, identity))
+            .collect();
+        let window_owner = self.owner_of(&family);
+        let family: HashSet<_> = family.into_values().collect();
+        GameProcesses {
+            protected: family.clone(),
+            family,
+            window_owner,
+        }
+    }
+
+    /// The game window among `family`, preferring the exe that actually runs.
+    fn owner_of(&self, family: &HashMap<u32, ProcessIdentity>) -> Option<ProcessIdentity> {
+        let launch = desktop::Launch {
+            exe: self.exe.as_deref(),
+            handoff: self.handoff.as_deref(),
+            manual: self.manual_exe.as_deref(),
+        };
+        desktop::game_window_owner(&Win32::new(), |pid| family.contains_key(&pid), launch)
+            .and_then(|pid| family.get(&pid).copied())
+            .filter(|identity| ProcessIdentity::read(identity.pid) == Some(*identity))
+    }
+}
+
+/// Toolhelp lists at least this process when the snapshot is readable.
+fn verified_process_list(processes: Vec<(u32, u32, String)>) -> Option<Vec<(u32, u32, String)>> {
+    bgd_logic::snapshot_if_listed(processes)
+}
+
+impl bgd_logic::Stamped for ProcessIdentity {
+    fn created(&self) -> u64 {
+        self.created
+    }
 }
 
 fn expand_children(
     family: &mut HashMap<u32, ProcessIdentity>,
     processes: &[(u32, u32, String)],
-    identify: impl Fn(u32) -> Option<ProcessIdentity>,
+    identify: impl FnMut(u32) -> Option<ProcessIdentity>,
 ) {
-    while processes.iter().any(|&(pid, parent, _)| {
-        !family.contains_key(&pid)
-            && family.get(&parent).copied().is_some_and(|parent| {
-                identify(pid).is_some_and(|child| {
-                    child.created > parent.created && family.insert(pid, child).is_none()
-                })
-            })
-    }) {}
+    let edges: Vec<(u32, u32)> = processes
+        .iter()
+        .map(|&(pid, parent, _)| (pid, parent))
+        .collect();
+    bgd_logic::expand_children(family, &edges, identify);
 }
 
 pub(crate) fn kept_families(keep: &[String]) -> HashSet<ProcessIdentity> {
@@ -307,6 +325,105 @@ const GUARD_INTERVAL: Duration = Duration::from_millis(500);
 const STARTUP_GUARD_TIME: Duration = Duration::from_secs(60);
 /// Stop retrying if this many consecutive attempts fail to hold the placement.
 const GUARD_FIXES: u32 = 8;
+
+const TIMING: desktop::Timing = desktop::Timing {
+    poll_interval: POLL_INTERVAL,
+    poll_attempts: POLL_ATTEMPTS,
+    guard_interval: GUARD_INTERVAL,
+    startup_guard: STARTUP_GUARD_TIME,
+    guard_fixes: GUARD_FIXES,
+};
+
+/// The live Win32 desktop behind `bgd_logic::desktop`, whose hand-off and placement
+/// rules are tested there against a fake.
+struct Win32 {
+    started: Instant,
+    /// The graphics-card counter, opened on first use (shortcut runs only).
+    gpu: std::cell::OnceCell<Option<GpuMeter>>,
+}
+
+impl Win32 {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            gpu: std::cell::OnceCell::new(),
+        }
+    }
+}
+
+impl desktop::Desktop for Win32 {
+    type Window = HWND;
+    type Error = windows::core::Error;
+
+    fn top_level_windows(&self) -> Vec<desktop::TopWindow<HWND>> {
+        top_level_windows()
+            .into_iter()
+            .map(|window| desktop::TopWindow {
+                hwnd: window.hwnd,
+                pid: window.pid,
+                area: window.area,
+            })
+            .collect()
+    }
+
+    fn is_app_window(&self, window: HWND) -> bool {
+        is_app_window(window)
+    }
+
+    fn has_title(&self, window: HWND) -> bool {
+        !window_title(window).is_empty()
+    }
+
+    fn window_pid(&self, window: HWND) -> u32 {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+        pid
+    }
+
+    fn process_path(&self, pid: u32) -> Option<PathBuf> {
+        process_path(pid)
+    }
+
+    fn is_minimized(&self, window: HWND) -> bool {
+        unsafe { IsIconic(window) }.as_bool()
+    }
+
+    fn window_rect(&self, window: HWND) -> Option<bgd_logic::Rect> {
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(window, &mut rect) }.ok()?;
+        Some(bgd_logic::Rect {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        })
+    }
+
+    fn is_chromeless(&self, window: HWND) -> bool {
+        chromeless(unsafe { GetWindowLongPtrW(window, GWL_STYLE) } as u32)
+    }
+
+    fn make_borderless(&self, window: HWND, bounds: Bounds) -> windows::core::Result<()> {
+        make_borderless(window, bounds)
+    }
+
+    fn bring_to_front(&self, window: HWND) {
+        bring_to_front(window);
+    }
+
+    fn sleep(&self, duration: Duration) {
+        thread::sleep(duration);
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+}
+
+/// No title bar and no sizing frame.
+fn chromeless(style: u32) -> bool {
+    style & (WS_CAPTION | WS_THICKFRAME).0 == 0
+}
 
 /// Counts placements, so the thread guarding an earlier one stops as soon as the
 /// window is given back or another game is started.
@@ -360,6 +477,7 @@ impl Undo {
 
     pub fn apply(self) {
         stop_guarding();
+        clear_saved_frame();
         if !unsafe { IsWindow(Some(self.hwnd)) }.as_bool() {
             return;
         }
@@ -378,6 +496,95 @@ impl Undo {
             let _ = SetWindowPlacement(self.hwnd, &self.placement);
         }
     }
+
+    /// Writes the frame so a crash or a later Desktop Mode can still restore it.
+    pub(crate) fn persist(&self, identity: ProcessIdentity) {
+        let frame = bgd_logic::WindowFrame {
+            pid: identity.pid,
+            created: identity.created,
+            style: self.style as i64,
+            ex_style: self.ex_style as i64,
+            show_cmd: self.placement.showCmd,
+            flags: self.placement.flags.0,
+            min_x: self.placement.ptMinPosition.x,
+            min_y: self.placement.ptMinPosition.y,
+            max_x: self.placement.ptMaxPosition.x,
+            max_y: self.placement.ptMaxPosition.y,
+            left: self.placement.rcNormalPosition.left,
+            top: self.placement.rcNormalPosition.top,
+            right: self.placement.rcNormalPosition.right,
+            bottom: self.placement.rcNormalPosition.bottom,
+            hwnd: Some(self.hwnd.0 as usize as u64),
+        };
+        let Some(path) = crate::gui::recovery_file(FRAME_FILE) else {
+            crate::journal::error("Window frame: the recovery folder is unavailable.");
+            return;
+        };
+        if let Err(error) = crate::gui::write_recovery(&path, &bgd_logic::format_frame(&frame)) {
+            crate::journal::error(&format!("Window frame: {error}"));
+        }
+    }
+}
+
+const FRAME_FILE: &str = "window-frame.txt";
+
+fn clear_saved_frame() {
+    if let Some(path) = crate::gui::recovery_file(FRAME_FILE) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// The frame written before a crash, if that process still has a window.
+pub(crate) fn load_saved_frame() -> Option<Undo> {
+    let path = crate::gui::recovery_file(FRAME_FILE)?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    let frame = bgd_logic::parse_frame(&text)?;
+    let identity = ProcessIdentity {
+        pid: frame.pid,
+        created: frame.created,
+    };
+    if ProcessIdentity::read(frame.pid) != Some(identity) {
+        clear_saved_frame();
+        return None;
+    }
+    let windows: Vec<bgd_logic::WindowInfo> = top_level_windows()
+        .into_iter()
+        .map(|window| bgd_logic::WindowInfo {
+            hwnd: window.hwnd.0 as usize as u64,
+            pid: window.pid,
+            app: is_app_window(window.hwnd),
+            area: window.area,
+        })
+        .collect();
+    let hwnd = bgd_logic::frame_window(frame.hwnd, frame.pid, &windows)
+        .and_then(|hwnd| usize::try_from(hwnd).ok())
+        .map(|hwnd| HWND(hwnd as *mut c_void))?;
+    let mut placement = WINDOWPLACEMENT {
+        length: size_of::<WINDOWPLACEMENT>() as u32,
+        flags: windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT_FLAGS(frame.flags),
+        showCmd: frame.show_cmd,
+        ..Default::default()
+    };
+    placement.ptMinPosition = windows::Win32::Foundation::POINT {
+        x: frame.min_x,
+        y: frame.min_y,
+    };
+    placement.ptMaxPosition = windows::Win32::Foundation::POINT {
+        x: frame.max_x,
+        y: frame.max_y,
+    };
+    placement.rcNormalPosition = RECT {
+        left: frame.left,
+        top: frame.top,
+        right: frame.right,
+        bottom: frame.bottom,
+    };
+    Some(Undo {
+        hwnd,
+        style: frame.style as isize,
+        ex_style: frame.ex_style as isize,
+        placement,
+    })
 }
 
 fn placement(hwnd: HWND) -> WINDOWPLACEMENT {
@@ -537,7 +744,9 @@ pub fn start(exe: &Path, target: Option<WindowTarget>) -> Result<Started, String
         let (undo, warning) = match target {
             Some(target) => {
                 let undo = Undo::capture(window.hwnd);
-                let warning = place(&window, target, placement_id).err().map(warn);
+                let warning = place(window.hwnd, window.pid, target, placement_id)
+                    .err()
+                    .map(warn);
                 (Some(undo), warning)
             }
             None => {
@@ -583,7 +792,7 @@ pub fn start(exe: &Path, target: Option<WindowTarget>) -> Result<Started, String
         command.current_dir(dir);
     }
     if let Some(target) = target.filter(|target| target.keep_in_area)
-        && (handoff.is_some() || is_unreal_shipping_exe(exe))
+        && (handoff.is_some() || bgd_logic::launch::is_unreal_shipping_exe(exe))
     {
         command.args(windowed_launch_args(target.bounds));
     }
@@ -591,8 +800,12 @@ pub fn start(exe: &Path, target: Option<WindowTarget>) -> Result<Started, String
         .spawn()
         .map_err(|error| format!("Could not start {}: {error}", exe.display()))?;
     let pid = child.id();
-    // ponytail: joined just after spawn, so a stub's first instants go untracked;
-    // CREATE_SUSPENDED would close that gap if a launcher ever races it.
+    // Joined just after spawn. CREATE_SUSPENDED would close the gap before the
+    // join, but it is deliberately not used: the gap is microseconds, while the
+    // new process is still in loader start-up and cannot have started children,
+    // and a game created suspended is the pattern anti-cheat drivers (EAC,
+    // BattlEye, Vanguard) watch for as code injection, so it risks a kick or ban
+    // for no practical gain.
     let job = Job::create()
         .filter(|job| job.assign(&child).is_ok())
         .map(Arc::new);
@@ -620,52 +833,15 @@ pub fn start(exe: &Path, target: Option<WindowTarget>) -> Result<Started, String
     })
 }
 
-/// What running a launcher shortcut came to.
-#[derive(Debug)]
-pub enum ShortcutEvent {
-    /// The game that is running, or that appeared after the shortcut ran.
-    Game(PathBuf),
-    Failed(String),
-}
-
-/// Programs a shortcut passes through on the way to the game: launchers and
-/// terminals outside the Windows folder (cmd, scripts and the shell live inside it).
-const LAUNCHER_PROCESSES: [&str; 16] = [
-    "battle.net.exe",
-    "ealauncher.exe",
-    "eadesktop.exe",
-    "epicgameslauncher.exe",
-    "epicwebhelper.exe",
-    "galaxyclient.exe",
-    "gameoverlayui.exe",
-    "openconsole.exe",
-    "pwsh.exe",
-    "steam.exe",
-    "steamerrorreporter.exe",
-    "steamservice.exe",
-    "steamwebhelper.exe",
-    "ubisoftconnect.exe",
-    "upc.exe",
-    "windowsterminal.exe",
-];
-
-/// Smaller windows are splash screens, login boxes and dialogs, not the game.
-const MIN_GAME_AREA: i64 = 640 * 360;
-/// Account switches and first-run updates make a launcher slow; this is the ceiling.
-const SHORTCUT_TIMEOUT: Duration = Duration::from_secs(300);
+pub use bgd_logic::shortcut::ShortcutEvent;
 
 pub fn is_shortcut(path: &Path) -> bool {
     path.extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"))
 }
 
-fn is_launcher(exe: &Path) -> bool {
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
-    let lower = exe.to_string_lossy().to_lowercase();
-    lower.starts_with(&root.to_lowercase())
-        || exe.file_name().is_some_and(|name| {
-            LAUNCHER_PROCESSES.contains(&name.to_string_lossy().to_lowercase().as_str())
-        })
+fn system_root() -> String {
+    std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned())
 }
 
 fn wide(path: &Path) -> Vec<u16> {
@@ -701,113 +877,6 @@ fn shell_open(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("Could not run {}: {error}", path.display()))
 }
 
-/// Each program that opened a window after `launched` (a FILETIME) with the area of
-/// its biggest one. Launchers, shells and windows too small for a game are skipped.
-fn new_windows(launched: u64) -> Vec<(PathBuf, i64)> {
-    let own = unsafe { GetCurrentProcessId() };
-    let mut programs: Vec<(PathBuf, i64)> = Vec::new();
-    let windows = top_level_windows().into_iter().filter(|window| {
-        window.pid != own && window.area >= MIN_GAME_AREA && is_app_window(window.hwnd)
-    });
-    for window in windows {
-        let Some(created) = ProcessIdentity::read(window.pid).map(|process| process.created) else {
-            continue;
-        };
-        let Some(exe) = process_path(window.pid).filter(|exe| !is_launcher(exe)) else {
-            continue;
-        };
-        if created < launched {
-            continue;
-        }
-        match programs
-            .iter_mut()
-            .find(|(known, _)| same_path(known, &exe))
-        {
-            Some(program) => program.1 = program.1.max(window.area),
-            None => programs.push((exe, window.area)),
-        }
-    }
-    programs
-}
-
-/// A program with a game-sized window, and how hard it has worked since it opened.
-#[derive(Clone, Debug)]
-struct Candidate {
-    exe: PathBuf,
-    area: i64,
-    /// One-second readings of its activity so far.
-    polls: u32,
-    /// Those readings added up: processor use (one core is 100) plus graphics-card use.
-    busy: f64,
-}
-
-impl Candidate {
-    fn mean(&self) -> f64 {
-        self.busy / f64::from(self.polls.max(1))
-    }
-}
-
-/// Readings before a program's activity can be compared with another's.
-const MEASURED: u32 = 5;
-/// Readings a lone window needs: its game may still be loading, or it may be an
-/// add-on that opened first.
-const LONE: u32 = 20;
-/// Readings after which the busiest program is taken even if nothing stands out.
-const GIVE_UP: u32 = 45;
-/// Activity below this is a program doing nothing.
-const IDLE: f64 = 5.0;
-/// How many times busier than every other program the game must be.
-const MARGIN: f64 = 2.0;
-
-/// The game among the programs that have a window now: the one we already expect,
-/// else the one that clearly works hardest (a game keeps the processor and the
-/// graphics card busy; an add-on, a launcher's window or a splash screen does not).
-/// `None` means keep watching.
-fn choose(candidates: &[Candidate], expected: &[PathBuf]) -> Option<usize> {
-    // An expected exe is taken once its window has stayed up for two polls.
-    if let Some(known) = candidates.iter().position(|candidate| {
-        candidate.polls >= 1 && expected.iter().any(|exe| same_path(exe, &candidate.exe))
-    }) {
-        return Some(known);
-    }
-    let best = (0..candidates.len()).max_by(|&a, &b| {
-        let (a, b) = (&candidates[a], &candidates[b]);
-        a.mean().total_cmp(&b.mean()).then(a.area.cmp(&b.area))
-    })?;
-    let lead = &candidates[best];
-    if lead.polls >= GIVE_UP {
-        return Some(best);
-    }
-    // A newcomer is not measured yet; deciding now would favour whoever opened first.
-    if candidates
-        .iter()
-        .any(|candidate| candidate.polls < MEASURED)
-    {
-        return None;
-    }
-    let rival = (0..candidates.len())
-        .filter(|&index| index != best)
-        .map(|index| candidates[index].mean())
-        .fold(0.0, f64::max);
-    let patience = if candidates.len() == 1 {
-        LONE
-    } else {
-        MEASURED
-    };
-    let clear = lead.mean() >= IDLE && lead.mean() >= MARGIN * rival;
-    (clear && lead.polls >= patience).then_some(best)
-}
-
-/// Rates the programs that open windows after a shortcut ran.
-struct Watcher {
-    launched: u64,
-    gpu: Option<GpuMeter>,
-    seen: Vec<Candidate>,
-    /// Processor time of each pid at the previous poll (100 ns units).
-    cpu: HashMap<u32, u64>,
-    at: Instant,
-}
-
 /// Processor time a process has used, kernel and user, in 100 ns units.
 fn cpu_ticks(pid: u32) -> Option<u64> {
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
@@ -821,127 +890,66 @@ fn cpu_ticks(pid: u32) -> Option<u64> {
     Some(ticks(kernel) + ticks(user))
 }
 
-impl Watcher {
-    fn new(launched: u64) -> Self {
-        Self {
-            launched,
-            // ponytail: without graphics-card counters only processor use is compared.
-            gpu: GpuMeter::open(),
-            seen: Vec::new(),
-            cpu: HashMap::new(),
-            at: Instant::now(),
-        }
+impl bgd_logic::shortcut::ShortcutHost for Win32 {
+    fn own_pid(&self) -> u32 {
+        unsafe { GetCurrentProcessId() }
     }
 
-    /// Reads every new window and its program's activity since the last poll; the
-    /// game once it stands out.
-    fn poll(&mut self, expected: &[PathBuf]) -> Option<PathBuf> {
-        let gpu = self
-            .gpu
+    fn process_created(&self, pid: u32) -> Option<u64> {
+        ProcessIdentity::read(pid).map(|process| process.created)
+    }
+
+    fn copies(&self, exe: &Path) -> Vec<u32> {
+        copies(exe).into_iter().map(|(pid, _)| pid).collect()
+    }
+
+    fn cpu_ticks(&self, pid: u32) -> Option<u64> {
+        cpu_ticks(pid)
+    }
+
+    fn gpu_load(&self) -> HashMap<u32, f64> {
+        // ponytail: without graphics-card counters only processor use is compared.
+        self.gpu
+            .get_or_init(GpuMeter::open)
             .as_ref()
             .map(|meter| gpu_load(&meter.read()))
-            .unwrap_or_default();
-        let seconds = self.at.elapsed().as_secs_f64().max(0.001);
-        self.at = Instant::now();
-        let mut cpu = HashMap::new();
-        let mut current = Vec::new();
-        for (exe, area) in new_windows(self.launched) {
-            // Helper processes count: a game spreads its work over several.
-            let (mut busy, mut measured) = (0.0, false);
-            for (pid, _) in copies(&exe) {
-                let Some(ticks) = cpu_ticks(pid) else {
-                    continue;
-                };
-                cpu.insert(pid, ticks);
-                if let Some(before) = self.cpu.get(&pid) {
-                    measured = true;
-                    busy += ticks.saturating_sub(*before) as f64 / 1e7 / seconds * 100.0
-                        + gpu.get(&pid).copied().unwrap_or(0.0);
-                }
-            }
-            let index = self
-                .seen
-                .iter()
-                .position(|candidate| same_path(&candidate.exe, &exe))
-                .unwrap_or_else(|| {
-                    self.seen.push(Candidate {
-                        exe,
-                        area,
-                        polls: 0,
-                        busy: 0.0,
-                    });
-                    self.seen.len() - 1
-                });
-            let candidate = &mut self.seen[index];
-            candidate.area = area;
-            if measured {
-                candidate.polls += 1;
-                candidate.busy += busy;
-            }
-            current.push(candidate.clone());
-        }
-        self.cpu = cpu;
-        choose(&current, expected).map(|index| current.swap_remove(index).exe)
+            .unwrap_or_default()
+    }
+
+    fn system_time(&self) -> u64 {
+        let now = unsafe { GetSystemTimeAsFileTime() };
+        u64::from(now.dwHighDateTime) << 32 | u64::from(now.dwLowDateTime)
+    }
+
+    fn is_file(&self, path: &Path) -> bool {
+        path.is_file()
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        path.exists()
+    }
+
+    fn shortcut_target(&self, lnk: &Path) -> Result<Option<PathBuf>, String> {
+        shortcut_target(lnk)
+    }
+
+    fn shell_open(&self, lnk: &Path) -> Result<(), String> {
+        shell_open(lnk)
+    }
+
+    fn system_root(&self) -> String {
+        system_root()
     }
 }
 
+/// Runs the shortcut and watches for its game (`bgd_logic::shortcut`).
 fn run_shortcut(
     lnk: &Path,
     remembered: Option<PathBuf>,
     placement_id: u32,
 ) -> Option<ShortcutEvent> {
-    let failed = |message: String| Some(ShortcutEvent::Failed(message));
-    if !lnk.is_file() {
-        return failed(format!("The shortcut {} was not found.", lnk.display()));
-    }
-    let target = match shortcut_target(lnk) {
-        Ok(target) => target,
-        Err(error) => return failed(error),
-    };
-    if let Some(missing) = target.as_ref().filter(|target| !target.exists()) {
-        return failed(format!(
-            "The shortcut {} points to {}, which does not exist.",
-            lnk.display(),
-            missing.display()
-        ));
-    }
-    // The game this shortcut led to last time, or the shortcut's own target when
-    // that is the game itself.
-    let expected = remembered
-        .into_iter()
-        .chain(target.filter(|target| !is_launcher(target)))
-        .collect::<Vec<_>>();
-    // Never start a second copy of a game that is already up.
-    if let Some(running) = expected.iter().find(|exe| !copies(exe).is_empty()) {
-        return Some(ShortcutEvent::Game(running.clone()));
-    }
-
-    let now = unsafe { GetSystemTimeAsFileTime() };
-    let launched = u64::from(now.dwHighDateTime) << 32 | u64::from(now.dwLowDateTime);
-    if let Err(error) = shell_open(lnk) {
-        return failed(error);
-    }
-    // ponytail: the game is the new program that works hardest (processor plus
-    // graphics card) among those with a window, so an add-on that sits idle loses;
-    // a lone add-on that stays busy for `LONE` seconds before the game's window
-    // opens would win, and "Forget" in the profile clears a wrong memory.
-    let mut watcher = Watcher::new(launched);
-    let deadline = Instant::now() + SHORTCUT_TIMEOUT;
-    while Instant::now() < deadline {
-        thread::sleep(POLL_INTERVAL);
-        if PLACEMENT.load(Ordering::SeqCst) != placement_id {
-            return None;
-        }
-        if let Some(game) = watcher.poll(&expected) {
-            return Some(ShortcutEvent::Game(game));
-        }
-    }
-    failed(format!(
-        "No game window appeared within {} minutes of running {}. If the game was already open, \
-         pick it from the open apps once.",
-        SHORTCUT_TIMEOUT.as_secs() / 60,
-        lnk.display()
-    ))
+    let cancelled = || PLACEMENT.load(Ordering::SeqCst) != placement_id;
+    bgd_logic::shortcut::run_shortcut(&Win32::new(), lnk, remembered, &cancelled, POLL_INTERVAL)
 }
 
 /// Runs the launcher shortcut `lnk` and reports, through `report`, the game it
@@ -969,30 +977,7 @@ pub fn launch_shortcut(
 
 /// Resolves the shipping executable next to a standard Unreal root launcher.
 fn unreal_launcher_target(exe: &Path) -> Option<PathBuf> {
-    let stem = exe.file_stem()?.to_str()?;
-    let dir = exe.parent()?;
-    let shipping = dir
-        .join(stem)
-        .join("Binaries")
-        .join("Win64")
-        .join(format!("{stem}-Win64-Shipping.exe"));
-    shipping.is_file().then_some(shipping)
-}
-
-fn is_unreal_shipping_exe(exe: &Path) -> bool {
-    exe.file_stem().is_some_and(|stem| {
-        stem.to_string_lossy()
-            .to_ascii_lowercase()
-            .ends_with("-win64-shipping")
-    }) && exe
-        .parent()
-        .and_then(Path::file_name)
-        .is_some_and(|name| name.eq_ignore_ascii_case("Win64"))
-        && exe
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::file_name)
-            .is_some_and(|name| name.eq_ignore_ascii_case("Binaries"))
+    bgd_logic::launch::unreal_shipping_candidate(exe).filter(|shipping| shipping.is_file())
 }
 
 fn windowed_launch_args(bounds: Bounds) -> [String; 4] {
@@ -1202,24 +1187,12 @@ pub(crate) fn process_path_from_handle(process: HANDLE) -> Option<PathBuf> {
 }
 
 pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
-    let normalize = |path: &Path| path.to_string_lossy().replace('/', "\\").to_lowercase();
-    normalize(a) == normalize(b)
+    desktop::same_path(a, b)
 }
 
-/// The main window of any running copy of `exe`: an unowned one beats a splash
-/// screen or dialog, then the biggest wins.
-fn running_instance(exe: &Path) -> Option<Window> {
-    let mut paths: HashMap<u32, Option<PathBuf>> = HashMap::new();
-    top_level_windows()
-        .into_iter()
-        .filter(|window| {
-            paths
-                .entry(window.pid)
-                .or_insert_with(|| process_path(window.pid))
-                .as_deref()
-                .is_some_and(|path| same_path(path, exe))
-        })
-        .max_by_key(|window| (is_app_window(window.hwnd), window.area))
+/// The main window of any running copy of `exe`.
+fn running_instance(exe: &Path) -> Option<desktop::TopWindow<HWND>> {
+    desktop::running_instance(&Win32::new(), exe)
 }
 
 /// Every running process as (pid, parent pid, lowercase file name).
@@ -1287,52 +1260,36 @@ fn place_window(
     target: WindowTarget,
     placement_id: u32,
 ) {
-    let mut previous = None;
-    for _ in 0..POLL_ATTEMPTS {
-        thread::sleep(POLL_INTERVAL);
-        if PLACEMENT.load(Ordering::SeqCst) != placement_id {
-            return;
-        }
-        let found = shipping
-            .and_then(running_instance)
-            .or_else(|| find_window(pid, job))
-            .or_else(|| running_instance(exe));
-        // Wait for the same window on two consecutive polls before placing it.
-        let identity = found.as_ref().map(|window| (window.hwnd, window.pid));
-        if let Some(window) = found
-            && identity == previous
-        {
-            let _ = place(&window, target, placement_id);
-            return;
-        }
-        previous = identity;
+    let in_job = |pid: u32| job.is_some_and(|job| job.contains(pid));
+    let in_job: Option<&dyn Fn(u32) -> bool> = job.is_some().then_some(&in_job);
+    let cancelled = || PLACEMENT.load(Ordering::SeqCst) != placement_id;
+    let found = desktop::settle_window(
+        &Win32::new(),
+        pid,
+        exe,
+        shipping,
+        in_job,
+        &cancelled,
+        TIMING,
+    );
+    if let Some(window) = found {
+        let _ = place(window.hwnd, window.pid, target, placement_id);
     }
-}
-
-fn find_window(pid: u32, job: Option<&Job>) -> Option<Window> {
-    let mut members = HashMap::new();
-    top_level_windows()
-        .into_iter()
-        .filter(|window| {
-            window.pid == pid
-                || job.is_some_and(|job| {
-                    *members
-                        .entry(window.pid)
-                        .or_insert_with(|| job.contains(window.pid))
-                })
-        })
-        .max_by_key(|window| (is_app_window(window.hwnd), window.area))
 }
 
 /// Makes a window borderless, raises it and keeps it in the target area.
-fn place(window: &Window, target: WindowTarget, placement_id: u32) -> windows::core::Result<()> {
+fn place(
+    hwnd: HWND,
+    pid: u32,
+    target: WindowTarget,
+    placement_id: u32,
+) -> windows::core::Result<()> {
     if PLACEMENT.load(Ordering::SeqCst) != placement_id {
         return Ok(());
     }
-    let placed = make_borderless(window.hwnd, target.bounds);
-    bring_to_front(window.hwnd);
+    let placed = desktop::place(&Win32::new(), hwnd, target.bounds);
     if placed.is_ok() {
-        guard(window, target, placement_id);
+        guard(hwnd, pid, target, placement_id);
     }
     placed
 }
@@ -1347,52 +1304,22 @@ fn warn(error: windows::core::Error) -> String {
     }
 }
 
-/// True when a window has no title bar or sizing frame and sits on `bounds`.
-fn is_placed(style: u32, rect: RECT, bounds: Bounds) -> bool {
-    let near = |a: i32, b: i32| (a - b).abs() <= 2;
-    style & (WS_CAPTION | WS_THICKFRAME).0 == 0
-        && near(rect.left, bounds.x)
-        && near(rect.top, bounds.y)
-        && near(rect.right - rect.left, bounds.width as i32)
-        && near(rect.bottom - rect.top, bounds.height as i32)
-}
-
 /// Keeps a software screen area for the session. A minimized window is left alone.
-fn guard(window: &Window, target: WindowTarget, placement_id: u32) {
+fn guard(hwnd: HWND, pid: u32, target: WindowTarget, placement_id: u32) {
     // HWND is not Send; the raw value is.
-    let raw = window.hwnd.0 as isize;
-    let pid = window.pid;
+    let raw = hwnd.0 as isize;
     thread::spawn(move || {
         let hwnd = HWND(raw as *mut c_void);
-        let started = Instant::now();
-        let mut fixes = 0;
-        while target.keep_in_area || started.elapsed() < STARTUP_GUARD_TIME {
-            thread::sleep(GUARD_INTERVAL);
-            if PLACEMENT.load(Ordering::SeqCst) != placement_id {
-                return;
-            }
-            let mut owner = 0;
-            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
-            if owner != pid {
-                return;
-            }
-            let mut rect = RECT::default();
-            let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
-            if unsafe { IsIconic(hwnd) }.as_bool()
-                || unsafe { GetWindowRect(hwnd, &mut rect) }.is_err()
-            {
-                continue;
-            }
-            if is_placed(style, rect, target.bounds) {
-                fixes = 0;
-                continue;
-            }
-            if fixes == GUARD_FIXES {
-                return;
-            }
-            fixes += 1;
-            let _ = make_borderless(hwnd, target.bounds);
-        }
+        let cancelled = || PLACEMENT.load(Ordering::SeqCst) != placement_id;
+        desktop::guard(
+            &Win32::new(),
+            hwnd,
+            pid,
+            target.bounds,
+            target.keep_in_area,
+            &cancelled,
+            TIMING,
+        );
     });
 }
 
@@ -1477,43 +1404,6 @@ mod tests {
     }
 
     #[test]
-    fn the_game_is_the_expected_exe_or_the_program_that_works_hardest() {
-        let program = |exe: &str, polls: u32, mean: f64| Candidate {
-            exe: PathBuf::from(exe),
-            area: 1,
-            polls,
-            busy: mean * f64::from(polls),
-        };
-        let addon = |polls, mean| program(r"C:\mx\addon.exe", polls, mean);
-        let game = |polls, mean| program(r"C:\mx\mxbikes.exe", polls, mean);
-        let pick = |candidates: &[Candidate], expected: &[&str]| {
-            let expected = expected.iter().map(PathBuf::from).collect::<Vec<_>>();
-            choose(candidates, &expected)
-        };
-
-        // The busy game beats an idle add-on that opened first (and is bigger).
-        let mut big_addon = addon(9, 1.0);
-        big_addon.area = 99;
-        assert_eq!(pick(&[big_addon, game(6, 40.0)], &[]), Some(1));
-        // A window with no measurements yet holds the decision back.
-        assert_eq!(pick(&[addon(9, 30.0), game(1, 90.0)], &[]), None);
-        // A close race waits, then the busiest is taken.
-        assert_eq!(pick(&[addon(9, 30.0), game(9, 40.0)], &[]), None);
-        assert_eq!(pick(&[addon(45, 30.0), game(45, 40.0)], &[]), Some(1));
-        // A lone window waits in case the game is still on its way.
-        assert_eq!(pick(&[addon(19, 30.0)], &[]), None);
-        assert_eq!(pick(&[addon(20, 30.0)], &[]), Some(0));
-        // An idle lone window is only taken at the end.
-        assert_eq!(pick(&[game(30, 1.0)], &[]), None);
-        assert_eq!(pick(&[game(45, 1.0)], &[]), Some(0));
-        // The remembered game wins at once, idle or not, whatever else is busy.
-        let remembered = [r"C:\MX\MXBikes.exe"];
-        assert_eq!(pick(&[addon(9, 90.0), game(1, 0.0)], &remembered), Some(1));
-        assert_eq!(pick(&[game(0, 0.0)], &remembered), None);
-        assert_eq!(pick(&[], &remembered), None);
-    }
-
-    #[test]
     fn a_shortcut_is_read_back_and_a_missing_one_is_reported() {
         let dir = temp_dir("shortcut");
         let (lnk, cmd) = (
@@ -1527,9 +1417,8 @@ mod tests {
 
         assert!(same_path(&target, cmd));
         assert!(is_shortcut(&lnk) && !is_shortcut(cmd));
-        // cmd is the stub, never the game; a Steam helper is a launcher too.
-        assert!(is_launcher(cmd) && is_launcher(Path::new(r"D:\Steam\steamwebhelper.exe")));
-        assert!(!is_launcher(Path::new(r"D:\Steam\mxbikes.exe")));
+        // cmd is the stub, never the game (the rest is tested in bgd_logic::shortcut).
+        assert!(bgd_logic::shortcut::is_launcher(cmd, &system_root()));
         assert!(matches!(missing, Some(ShortcutEvent::Failed(_))));
     }
 
@@ -1608,19 +1497,28 @@ mod tests {
             (13, 12, String::new()),
             (12, 10, String::new()),
             (11, 10, String::new()),
+            (14, 10, String::new()),
             (20, 2, String::new()),
         ];
         let all = HashMap::from([
             (11, identity(11, 20)),
             (12, identity(12, 40)),
             (13, identity(13, 50)),
+            (14, identity(14, 30)),
             (20, identity(20, 60)),
         ]);
         expand_children(&mut family, &processes, |pid| all.get(&pid).copied());
         assert_eq!(
             family.keys().copied().collect::<HashSet<_>>(),
-            HashSet::from([10, 12, 13])
+            HashSet::from([10, 12, 13, 14])
         );
+    }
+
+    #[test]
+    fn an_empty_process_snapshot_is_not_a_list_of_processes() {
+        assert!(verified_process_list(Vec::new()).is_none());
+        let listed = verified_process_list(vec![(4, 0, "game.exe".to_owned())]).unwrap();
+        assert_eq!(listed, [(4, 0, "game.exe".to_owned())]);
     }
 
     #[test]
@@ -1656,24 +1554,11 @@ mod tests {
     }
 
     #[test]
-    fn a_window_counts_as_placed_only_without_a_title_bar_and_on_the_area() {
-        let bounds = Bounds {
-            x: 1920,
-            y: 0,
-            width: 2560,
-            height: 1440,
-        };
-        let on_area = RECT {
-            left: 1921,
-            top: 0,
-            right: 4480,
-            bottom: 1440,
-        };
-        assert!(is_placed(WS_POPUP.0, on_area, bounds));
-        assert!(!is_placed(WS_POPUP.0 | WS_CAPTION.0, on_area, bounds));
-        assert!(!is_placed(WS_POPUP.0 | WS_THICKFRAME.0, on_area, bounds));
-        let moved = RECT { left: 0, ..on_area };
-        assert!(!is_placed(WS_POPUP.0, moved, bounds));
+    fn only_a_window_without_a_title_bar_or_sizing_frame_is_chromeless() {
+        // Where it sits is checked by bgd_logic::desktop::is_placed.
+        assert!(chromeless(WS_POPUP.0));
+        assert!(!chromeless(WS_POPUP.0 | WS_CAPTION.0));
+        assert!(!chromeless(WS_POPUP.0 | WS_THICKFRAME.0));
     }
 
     #[test]

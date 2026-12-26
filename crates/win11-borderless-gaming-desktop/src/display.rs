@@ -1,6 +1,5 @@
 use std::{cmp::Reverse, collections::BTreeSet, fmt, mem::size_of};
 
-use serde::{Deserialize, Serialize};
 use windows::{
     Win32::{
         Devices::Display::{
@@ -32,42 +31,7 @@ use windows::{
 /// in `DeviceID`.
 const EDD_GET_DEVICE_INTERFACE_NAME: u32 = 1;
 
-/// A display resolution in physical pixels.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-pub struct Resolution {
-    pub width: u32,
-    pub height: u32,
-}
-
-impl Resolution {
-    pub const fn new(width: u32, height: u32) -> Self {
-        Self { width, height }
-    }
-}
-
-impl fmt::Display for Resolution {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{} × {}", self.width, self.height)
-    }
-}
-
-/// A resolution together with its refresh rate in hertz.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct Mode {
-    pub resolution: Resolution,
-    pub refresh: u32,
-}
-
-impl fmt::Display for Mode {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}", self.resolution)?;
-        // 0 and 1 mean "hardware default" to the driver, not a real rate.
-        if self.refresh > 1 {
-            write!(formatter, " @ {} Hz", self.refresh)?;
-        }
-        Ok(())
-    }
-}
+pub use bgd_logic::model::{Bounds, Mode, Resolution};
 
 /// The result of asking Windows to apply a supported resolution.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -178,15 +142,6 @@ impl std::error::Error for DisplayError {
             | Self::LayoutRejected(_) => None,
         }
     }
-}
-
-/// A monitor's rectangle on the virtual desktop, in physical pixels.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Bounds {
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
 }
 
 /// A monitor that is currently part of the desktop.
@@ -430,11 +385,7 @@ pub(crate) fn gaming_refresh(
     if rates.is_empty() {
         return Ok(None);
     }
-    let mut choices = rates
-        .contains(&current)
-        .then_some(current)
-        .into_iter()
-        .chain(rates.into_iter().filter(|&rate| rate != current));
+    let mut choices = bgd_logic::launch::refresh_order(&rates, current).into_iter();
     let first = choices
         .next()
         .expect("at least one advertised refresh rate");

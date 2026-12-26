@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::HashSet,
     error::Error,
     fs::{self, OpenOptions},
     io::Write as _,
@@ -18,10 +18,9 @@ use eframe::egui::{
     RichText, Stroke, StrokeKind, TextStyle, Vec2, WidgetInfo, WidgetType,
 };
 use raw_window_handle::RawWindowHandle;
-use serde::{Deserialize, Serialize};
 use tray_icon::{
     Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent,
-    menu::{ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem},
+    menu::{CheckMenuItem, ContextMenu, Menu, MenuEvent, MenuItem, PredefinedMenuItem},
 };
 use windows::{
     Win32::{
@@ -39,20 +38,25 @@ use crate::sound;
 use crate::{
     app::{self, ToggleOptions},
     area,
-    audio::{self, OutputDevice, OutputSnapshot},
+    audio::{self, OutputDevice},
     behavior, boost,
     display::{self, ChangeOutcome, DisplayError, Resolution},
     game, hotkey, layout, perf,
+};
+use bgd_logic::settings::{
+    CURRENT_SETTINGS_VERSION, DriverRestore, DurableModeState, FeatureChoices, GameProfile,
+    ModeStateError, PendingResolution, ResolutionProfile, Settings, decode_mode_state,
+    encode_mode_state, migrate_settings, shortcut_key,
 };
 
 const APP_ID: &str = "win11-borderless-gaming-desktop";
 const APP_TITLE: &str = "Borderless Gaming Desktop";
 const APP_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const STORAGE_KEY: &str = "gui-settings";
-const CURRENT_SETTINGS_VERSION: u8 = 2;
-const CURRENT_MODE_STATE_VERSION: u8 = 2;
 const MODE_STATE_FILE_NAME: &str = "mode-state.ron";
 const MODE_STATE_TEMP_FILE_NAME: &str = "mode-state.tmp";
+const SWITCHING_FILE: &str = "switching.txt";
+const CORRUPT_SETTINGS_FILE: &str = "gui-settings.bad.ron";
 const EFRAME_WINDOW_STORAGE_KEY: &str = "window";
 const EFRAME_MEMORY_STORAGE_KEY: &str = "egui";
 const MODE_BUTTON_CLICK_ANIMATION_SECONDS: f64 = 0.16;
@@ -149,56 +153,14 @@ fn window_icon() -> Option<egui::IconData> {
     })
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default)]
-struct FeatureChoices {
-    change_resolution: bool,
-    change_output_device: bool,
-    taskbar_auto_hide: bool,
-    desktop_icons: bool,
-    desktop_background: bool,
-    minimize_all_windows: bool,
-    // Only acts when the chosen monitor is not already the primary one.
-    make_monitor_primary: bool,
-    // Where the game's picture sits on the monitor when the driver does not.
-    screen_area: area::ScreenArea,
-    // Minimizing, freezing and quitting apps leave other monitors alone.
-    single_display: bool,
-    boost_performance: bool,
-    auto_freeze: bool,
-    performance_power_on_ac: bool,
+/// Win32-side helpers for the saved choices; the data lives in `bgd_logic`.
+trait FeatureChoicesExt {
+    fn toggle_options(&self) -> ToggleOptions;
+    /// The monitor whose windows and apps are touched; `None` means all of them.
+    fn scope(&self, monitor: Option<&display::Monitor>) -> Option<display::Bounds>;
 }
 
-#[allow(clippy::derivable_impls)]
-impl Default for FeatureChoices {
-    fn default() -> Self {
-        Self {
-            change_resolution: true,
-            change_output_device: false,
-            taskbar_auto_hide: true,
-            desktop_icons: true,
-            desktop_background: true,
-            minimize_all_windows: true,
-            make_monitor_primary: true,
-            screen_area: area::ScreenArea::default(),
-            single_display: false,
-            boost_performance: true,
-            auto_freeze: false,
-            performance_power_on_ac: false,
-        }
-    }
-}
-
-impl FeatureChoices {
-    /// The software area replaces the driver mode, so only one of them acts.
-    fn uses_area(&self) -> bool {
-        self.change_resolution && self.screen_area.is_active()
-    }
-
-    fn changes_driver_resolution(&self) -> bool {
-        self.change_resolution && !self.screen_area.is_active()
-    }
-
+impl FeatureChoicesExt for FeatureChoices {
     fn toggle_options(&self) -> ToggleOptions {
         ToggleOptions {
             taskbar_auto_hide: self.taskbar_auto_hide,
@@ -207,70 +169,11 @@ impl FeatureChoices {
         }
     }
 
-    /// The monitor whose windows and apps are touched; `None` means all of them.
     fn scope(&self, monitor: Option<&display::Monitor>) -> Option<display::Bounds> {
         monitor
             .filter(|_| self.single_display)
             .map(|monitor| monitor.bounds)
     }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-enum ResolutionProfile {
-    Desktop,
-    Gaming,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-struct PendingResolution {
-    profile: ResolutionProfile,
-    target: Resolution,
-}
-
-impl PendingResolution {
-    const fn desktop(target: Resolution) -> Self {
-        Self {
-            profile: ResolutionProfile::Desktop,
-            target,
-        }
-    }
-
-    const fn gaming(target: Resolution) -> Self {
-        Self {
-            profile: ResolutionProfile::Gaming,
-            target,
-        }
-    }
-
-    const fn for_mode(gaming_mode_active: bool, target: Resolution) -> Self {
-        if gaming_mode_active {
-            Self::gaming(target)
-        } else {
-            Self::desktop(target)
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct DriverRestore {
-    monitor_id: String,
-    mode: display::Mode,
-}
-
-/// One saved game: what to launch and the settings to launch it with.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-struct GameProfile {
-    exe: String,
-    monitor_id: Option<String>,
-    features: FeatureChoices,
-    gaming_resolution: Option<Resolution>,
-    gaming_output_device_id: Option<String>,
-}
-
-/// Shortcuts are remembered by lowercase path: Windows paths ignore case.
-fn shortcut_key(path: &str) -> String {
-    path.trim().to_lowercase()
 }
 
 // ponytail: profiles have no stored name; the exe's file name labels them.
@@ -281,162 +184,52 @@ fn profile_label(profile: &GameProfile, index: usize) -> String {
     )
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default)]
-struct Settings {
-    #[serde(default = "legacy_settings_version")]
-    settings_version: u8,
-    gaming_mode_active: bool,
-    profiles: Vec<GameProfile>,
-    selected_profile: Option<usize>,
-    // The monitor Gaming Mode acts on, chosen by its stable interface path.
-    gaming_monitor_id: Option<String>,
-    features: FeatureChoices,
-    active_mode_features: Option<FeatureChoices>,
-    taskbar_auto_hide_before_activation: Option<bool>,
-    desktop_resolution: Option<Resolution>,
-    gaming_resolution: Option<Resolution>,
-    gaming_output_device_id: Option<String>,
-    output_before_activation: Option<OutputSnapshot>,
-    // Stable id of the primary monitor Gaming Mode replaced; restored on exit.
-    primary_before_activation: Option<String>,
-    pending_resolution: Option<PendingResolution>,
-    driver_restore: Option<DriverRestore>,
-    #[serde(default, skip_serializing, rename = "pending_resolution_target")]
-    legacy_pending_resolution_target: Option<Resolution>,
-    sounds_enabled: bool,
-    #[serde(skip)]
-    startup_at_login: bool,
-    startup_minimized: bool,
-    // Puts every monitor the Screen resolution card changed back to native on quit.
-    reset_resolution_on_quit: bool,
-    // On: Gaming Mode puts the card's displays back and applies its own
-    // resolution. Off: a display the card changed or saved keeps what the card set.
-    gaming_overrides_screen_resolution: bool,
-    // Keep the existing on-disk key for the shared Freeze and Quit exceptions.
-    quit_keep: Vec<String>,
-    // The game each launcher shortcut led to last time: lowercase .lnk path -> exe.
-    shortcut_games: BTreeMap<String, String>,
-    window_transparency: u8,
-    tray_close_notice_acknowledged: bool,
-}
-
-const fn legacy_settings_version() -> u8 {
-    0
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            settings_version: CURRENT_SETTINGS_VERSION,
-            gaming_mode_active: false,
-            profiles: Vec::new(),
-            selected_profile: None,
-            gaming_monitor_id: None,
-            features: FeatureChoices::default(),
-            active_mode_features: None,
-            taskbar_auto_hide_before_activation: None,
-            desktop_resolution: None,
-            gaming_resolution: None,
-            gaming_output_device_id: None,
-            output_before_activation: None,
-            primary_before_activation: None,
-            pending_resolution: None,
-            driver_restore: None,
-            legacy_pending_resolution_target: None,
-            sounds_enabled: true,
-            startup_at_login: false,
-            startup_minimized: false,
-            reset_resolution_on_quit: true,
-            gaming_overrides_screen_resolution: true,
-            quit_keep: Vec::new(),
-            shortcut_games: BTreeMap::new(),
-            window_transparency: 0,
-            tray_close_notice_acknowledged: false,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(default)]
-struct DurableModeState {
-    version: u8,
-    active: bool,
-    active_mode_features: Option<FeatureChoices>,
-    taskbar_auto_hide_before_activation: Option<bool>,
-    output_before_activation: Option<OutputSnapshot>,
-    primary_before_activation: Option<String>,
-    pending_resolution: Option<PendingResolution>,
-    driver_restore: Option<DriverRestore>,
-    #[serde(default, skip_serializing, rename = "pending_resolution_target")]
-    legacy_pending_resolution_target: Option<Resolution>,
-}
-
-impl Default for DurableModeState {
-    fn default() -> Self {
-        Self {
-            version: CURRENT_MODE_STATE_VERSION,
-            active: false,
-            active_mode_features: None,
-            taskbar_auto_hide_before_activation: None,
-            output_before_activation: None,
-            primary_before_activation: None,
-            pending_resolution: None,
-            driver_restore: None,
-            legacy_pending_resolution_target: None,
-        }
-    }
-}
-
-impl DurableModeState {
-    fn from_settings(settings: &Settings) -> Self {
-        Self {
-            version: CURRENT_MODE_STATE_VERSION,
-            active: settings.gaming_mode_active,
-            active_mode_features: settings.active_mode_features.clone(),
-            taskbar_auto_hide_before_activation: settings.taskbar_auto_hide_before_activation,
-            output_before_activation: settings.output_before_activation.clone(),
-            primary_before_activation: settings.primary_before_activation.clone(),
-            pending_resolution: settings.pending_resolution,
-            driver_restore: settings.driver_restore.clone(),
-            legacy_pending_resolution_target: None,
-        }
-    }
-
-    fn apply_to_settings(&self, settings: &mut Settings) {
-        settings.gaming_mode_active = self.active;
-        settings.active_mode_features = self.active_mode_features.clone();
-        settings.taskbar_auto_hide_before_activation = self.taskbar_auto_hide_before_activation;
-        settings.output_before_activation = self.output_before_activation.clone();
-        settings.primary_before_activation = self.primary_before_activation.clone();
-        settings.pending_resolution = self.pending_resolution;
-        settings.driver_restore = self.driver_restore.clone();
-        settings.legacy_pending_resolution_target = None;
-    }
-}
-
-fn migrate_durable_mode_state(state: &mut DurableModeState) -> Result<bool, String> {
-    if state.version == 1 {
-        state.pending_resolution = state.pending_resolution.or_else(|| {
-            state
-                .legacy_pending_resolution_target
-                .map(|target| PendingResolution::for_mode(state.active, target))
-        });
-        state.legacy_pending_resolution_target = None;
-        state.version = CURRENT_MODE_STATE_VERSION;
-        Ok(true)
-    } else if state.version == CURRENT_MODE_STATE_VERSION {
-        Ok(false)
-    } else {
-        Err(format!(
-            "The saved mode-state version {} is unsupported.",
-            state.version
-        ))
-    }
-}
-
 /// A small crash-recovery file next to the mode state; its directory is created.
+/// Present from the start of a mode switch until it returns. A crash skips
+/// the destructor, so the next start can finish restoring the desktop.
+struct SwitchMark(Option<PathBuf>);
+
+impl SwitchMark {
+    fn arm() -> Self {
+        let path = recovery_file(SWITCHING_FILE);
+        match &path {
+            Some(path) => {
+                if let Err(error) = fs::write(path, "1\n") {
+                    crate::journal::error(&format!(
+                        "Could not write the switch marker {}: {error}",
+                        path.display()
+                    ));
+                }
+            }
+            None => {
+                crate::journal::error("Could not create the recovery folder for the switch marker.")
+            }
+        }
+        Self(path)
+    }
+}
+
+impl Drop for SwitchMark {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn switch_marker_present() -> bool {
+    recovery_file(SWITCHING_FILE).is_some_and(|path| path.is_file())
+}
+
+fn clear_switch_marker() {
+    if let Some(path) = recovery_file(SWITCHING_FILE) {
+        let _ = fs::remove_file(path);
+    }
+}
+
 pub(crate) fn recovery_file(name: &str) -> Option<PathBuf> {
     let directory = eframe::storage_dir(APP_ID)?;
     fs::create_dir_all(&directory).ok()?;
@@ -474,14 +267,19 @@ fn load_durable_mode_state_at(path: &Path) -> Result<Option<(DurableModeState, b
             ));
         }
     };
-    let mut state: DurableModeState = ron::from_str(&serialized).map_err(|error| {
-        format!(
-            "Could not decode the saved mode state {}: {error}",
-            path.display()
-        )
-    })?;
-    let needs_persist = migrate_durable_mode_state(&mut state)?;
-    Ok(Some((state, needs_persist)))
+    match decode_mode_state(&serialized) {
+        Ok(loaded) => Ok(Some(loaded)),
+        Err(ModeStateError::Corrupt(error)) => {
+            let bad = bgd_logic::quarantine_path(path);
+            let _ = fs::rename(path, &bad);
+            Err(format!(
+                "Could not decode the saved mode state {} (kept as {}): {error}",
+                path.display(),
+                bad.display()
+            ))
+        }
+        Err(ModeStateError::Unsupported(error)) => Err(error),
+    }
 }
 
 fn save_durable_mode_state(state: &DurableModeState) -> Result<(), String> {
@@ -494,8 +292,7 @@ fn save_durable_mode_state_at(
     temporary_path: &Path,
     state: &DurableModeState,
 ) -> Result<(), String> {
-    let serialized = ron::to_string(state)
-        .map_err(|error| format!("Could not encode the mode recovery state: {error}"))?;
+    let serialized = encode_mode_state(state)?;
     write_recovery_at(path, temporary_path, &serialized)
 }
 
@@ -550,41 +347,6 @@ fn wide_path(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
 
-fn migrate_settings(settings: &mut Settings, legacy_taskbar_auto_hide: bool) {
-    if settings.settings_version >= CURRENT_SETTINGS_VERSION {
-        return;
-    }
-
-    if settings.settings_version == 0 {
-        // Before the app owned its mode state, taskbar auto-hide was the source
-        // of truth. Consult it exactly once while migrating so an in-progress
-        // Gaming session remains recoverable after upgrading.
-        settings.gaming_mode_active = legacy_taskbar_auto_hide;
-        if settings.gaming_mode_active {
-            if settings.active_mode_features.is_none() {
-                settings.active_mode_features = Some(settings.features.clone());
-            }
-            if settings.features.taskbar_auto_hide {
-                // The legacy app always restored auto-hide to off.
-                settings.taskbar_auto_hide_before_activation = Some(false);
-            }
-        } else {
-            settings.active_mode_features = None;
-            settings.taskbar_auto_hide_before_activation = None;
-        }
-    }
-
-    if settings.settings_version < 2 {
-        settings.pending_resolution = settings.pending_resolution.or_else(|| {
-            settings
-                .legacy_pending_resolution_target
-                .map(|target| PendingResolution::for_mode(settings.gaming_mode_active, target))
-        });
-        settings.legacy_pending_resolution_target = None;
-    }
-    settings.settings_version = CURRENT_SETTINGS_VERSION;
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TrayCommand {
     Open,
@@ -635,7 +397,7 @@ enum TrayIconState {
 
 struct TrayMenuItems {
     menu: Menu,
-    profiles: Vec<MenuItem>,
+    profiles: Vec<CheckMenuItem>,
     mode: MenuItem,
     mode_without_resolution: MenuItem,
     taskbar: MenuItem,
@@ -920,8 +682,7 @@ fn resolve_monitor<'a>(
     monitors: &'a [display::Monitor],
     id: Option<&str>,
 ) -> Option<&'a display::Monitor> {
-    id.and_then(|id| monitors.iter().find(|monitor| monitor.id == id))
-        .or(monitors.first())
+    bgd_logic::pick_by_id(monitors, id, |monitor| monitor.id.as_str())
 }
 
 fn resolution_is_allowed(resolution: Resolution, native: Option<Resolution>) -> bool {
@@ -998,14 +759,23 @@ struct GuiApp {
     tray_icon_state: TrayIconState,
     tray_menu: Menu,
     // One entry per saved game, kept so the menu is rebuilt only when they change.
-    tray_profile_items: Vec<MenuItem>,
+    tray_profile_items: Vec<CheckMenuItem>,
     tray_profile_labels: Vec<String>,
     tray_mode_item: MenuItem,
     tray_mode_without_resolution_item: MenuItem,
     tray_taskbar_item: MenuItem,
     tray_menu_state: ModeVisualState,
+    /// Whether the mode item currently names the restore hotkey.
+    tray_hotkey_hint: Option<String>,
+    /// The restore-hotkey text field, applied on Enter or when it loses focus.
+    hotkey_draft: String,
+    tray_tooltip: String,
     // Auto-hide was on and the Show taskbar button turned it off for now.
     taskbar_access: bool,
+    /// The taskbar's auto-hide state and when it was read. Asking Explorer is a
+    /// cross-process message that stalls while Explorer hangs, so the painted
+    /// frame reuses a recent answer instead of asking every frame.
+    taskbar_auto_hide_seen: Option<(Instant, bool)>,
     mode_transition: Option<ModeTransitionState>,
     activation_changes_resolution: bool,
     sound_player: sound::SoundPlayer,
@@ -1026,8 +796,7 @@ struct GuiApp {
     cleanup_prompt: Option<(CleanupAction, Vec<game::RunningApp>)>,
     next_boost_check: Instant,
     auto_freeze_applied: bool,
-    observed_game: Option<game::ProcessIdentity>,
-    missing_game_polls: u8,
+    game_watch: bgd_logic::boost::GameWatch<game::ProcessIdentity>,
     // Every game process already raised to Above normal.
     tuned_games: HashSet<game::ProcessIdentity>,
     last_ac_status: Option<bool>,
@@ -1047,9 +816,19 @@ struct GuiApp {
     // The apps the "Quit other apps except" list offered the last time it was refreshed.
     quit_candidates: Vec<game::RunningApp>,
     // Quit waits for the apps to go on its own thread and reports back here.
-    quit_sender: mpsc::Sender<Result<boost::QuitReport, String>>,
-    quit_reports: Receiver<Result<boost::QuitReport, String>>,
-    quit_running: bool,
+    cleanup_sender: mpsc::Sender<CleanupOutcome>,
+    cleanup_reports: Receiver<CleanupOutcome>,
+    cleanup_running: bool,
+    /// A watched game quit while a switch was already on screen.
+    deferred_game_exit: Option<u32>,
+    /// A mode switch asked for while a background cleanup ran (the hotkey, the
+    /// tray or the button), with its change-resolution choice.
+    toggle_after_cleanup: Option<bool>,
+    /// A tray Quit asked for while a background cleanup ran. It wins
+    /// over a queued switch, since quitting restores Desktop Mode anyway.
+    quit_after_busy: bool,
+    /// The previous process died mid-switch. Finish Desktop Mode on the first frame.
+    restore_after_crash: bool,
 }
 
 impl GuiApp {
@@ -1059,11 +838,24 @@ impl GuiApp {
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         configure_context(&creation_context.egui_ctx);
 
-        let mut settings: Settings = creation_context
+        let stored = creation_context
             .storage
-            .and_then(|storage| eframe::get_value(storage, STORAGE_KEY))
-            .unwrap_or_default();
+            .and_then(|storage| storage.get_string(STORAGE_KEY));
+        let loaded = bgd_logic::settings::decode_settings(stored.as_deref());
+        let mut settings = loaded.settings;
         let mut errors = Vec::new();
+        if let (Some(error), Some(text)) = (loaded.corrupt, stored) {
+            // The next save overwrites the store, so keep the unreadable copy.
+            let kept = recovery_file(CORRUPT_SETTINGS_FILE)
+                .filter(|path| fs::write(path, &text).is_ok())
+                .map_or_else(String::new, |path| {
+                    format!(" A copy is in {}.", path.display())
+                });
+            let message = format!(
+                "Saved settings could not be read and were reset to the defaults ({error}).{kept}"
+            );
+            errors.push(message);
+        }
         if settings.settings_version < CURRENT_SETTINGS_VERSION {
             migrate_settings(&mut settings, app::taskbar_auto_hide_enabled());
         }
@@ -1088,6 +880,13 @@ impl GuiApp {
         settings.window_transparency = settings
             .window_transparency
             .min(behavior::MAX_TRANSPARENCY_PERCENT);
+        if let Err(error) = bgd_logic::hotkey::parse_hotkey(&settings.restore_hotkey) {
+            errors.push(format!(
+                "Restore hotkey: {error} Using {} instead.",
+                bgd_logic::hotkey::DEFAULT_RESTORE_HOTKEY
+            ));
+            bgd_logic::hotkey::DEFAULT_RESTORE_HOTKEY.clone_into(&mut settings.restore_hotkey);
+        }
 
         match behavior::startup_at_login_enabled() {
             Ok(enabled) => settings.startup_at_login = enabled,
@@ -1171,8 +970,46 @@ impl GuiApp {
 
         let (game_exit_sender, game_exits) = mpsc::channel();
         let (exit_press_sender, exit_presses) = mpsc::channel();
-        let (quit_sender, quit_reports) = mpsc::channel();
+        let (cleanup_sender, cleanup_reports) = mpsc::channel();
         let (shortcut_sender, shortcut_events) = mpsc::channel();
+
+        // Windows minimized by a run that crashed or was closed in Gaming Mode.
+        // In Desktop Mode they are owed back now.
+        let window_layout = layout::Layout::load_saved().and_then(|windows| {
+            if gaming_mode {
+                Some(windows)
+            } else {
+                windows.restore();
+                None
+            }
+        });
+        let saved_frame = game::load_saved_frame();
+        let game_undo = if gaming_mode {
+            saved_frame
+        } else {
+            if let Some(undo) = saved_frame {
+                undo.apply();
+            }
+            None
+        };
+        let restore_after_crash =
+            bgd_logic::should_finish_desktop_restore(switch_marker_present(), gaming_mode);
+        if switch_marker_present() && !gaming_mode {
+            clear_switch_marker();
+            errors.push("A mode switch stopped before Windows was changed.".to_owned());
+        }
+        if restore_after_crash {
+            let message =
+                "The last mode switch was interrupted. Restoring Desktop Mode.".to_owned();
+            errors.push(message);
+        }
+        // Everything shown at start-up also goes to app.log for bug reports.
+        for error in errors
+            .iter()
+            .chain(pending_resolution.as_ref().map(|(_, error)| error))
+        {
+            crate::journal::error(error);
+        }
 
         let mut app = Self {
             settings,
@@ -1194,7 +1031,11 @@ impl GuiApp {
             tray_mode_without_resolution_item: tray_menu_items.mode_without_resolution,
             tray_taskbar_item: tray_menu_items.taskbar,
             tray_menu_state: mode_state,
+            tray_hotkey_hint: None,
+            hotkey_draft: String::new(),
+            tray_tooltip: String::new(),
             taskbar_access: false,
+            taskbar_auto_hide_seen: None,
             mode_transition: None,
             activation_changes_resolution: true,
             sound_player: sound::SoundPlayer::default(),
@@ -1213,24 +1054,27 @@ impl GuiApp {
             cleanup_prompt: None,
             next_boost_check: Instant::now(),
             auto_freeze_applied: false,
-            observed_game: None,
-            missing_game_polls: 0,
+            game_watch: bgd_logic::boost::GameWatch::default(),
             tuned_games: HashSet::new(),
             last_ac_status: None,
-            game_undo: None,
+            game_undo,
             exit_hotkey: None,
             exit_hotkey_tried: false,
             exit_press_sender,
             exit_presses,
             running_apps: game::running_apps(),
             resolution_tool: ResolutionTool::default(),
-            window_layout: None,
+            window_layout,
             frozen_apps: 0,
             apps_note: String::new(),
             quit_candidates: Vec::new(),
-            quit_sender,
-            quit_reports,
-            quit_running: false,
+            cleanup_sender,
+            cleanup_reports,
+            cleanup_running: false,
+            deferred_game_exit: None,
+            toggle_after_cleanup: None,
+            quit_after_busy: false,
+            restore_after_crash,
         };
         app.refresh_resolution_tool();
         app.draft_native();
@@ -1269,6 +1113,9 @@ impl GuiApp {
     }
 
     fn toggle_mode(&mut self, context: &egui::Context, frame: &mut eframe::Frame) {
+        // Switching modes turns auto-hide on or off.
+        self.taskbar_auto_hide_seen = None;
+        let _switch_mark = SwitchMark::arm();
         self.errors.clear();
         self.apps_note.clear();
         self.pending_resolution = None;
@@ -1299,10 +1146,10 @@ impl GuiApp {
             area::release();
             match boost::resume_all() {
                 Ok(()) => self.frozen_apps = 0,
-                Err(error) => self.errors.push(error),
+                Err(error) => push_unique_error(&mut self.errors, error),
             }
             if let Err(error) = perf::release() {
-                self.errors.push(error);
+                push_unique_error(&mut self.errors, error);
             }
         }
         let choices = if was_enabled {
@@ -1319,6 +1166,17 @@ impl GuiApp {
                 self.activation_changes_resolution && !card_wins,
             );
             self.activation_changes_resolution = true;
+            if self.gaming_monitor_missing()
+                && let Some(monitor) = self.target_monitor()
+            {
+                push_unique_error(
+                    &mut self.errors,
+                    format!(
+                        "The saved Gaming Mode display is not connected, so Gaming Mode used {} instead.",
+                        monitor.label
+                    ),
+                );
+            }
             let previous_pending_resolution = self.settings.pending_resolution;
             let previous_output_snapshot = self.settings.output_before_activation.clone();
             let previous_primary = self.settings.primary_before_activation.clone();
@@ -1354,7 +1212,7 @@ impl GuiApp {
                 match audio::default_output_snapshot() {
                     Ok(snapshot) => self.settings.output_before_activation = Some(snapshot),
                     Err(error) => {
-                        self.errors.push(error);
+                        push_unique_error(&mut self.errors, error);
                         self.begin_fixed_size_settle(context);
                         return;
                     }
@@ -1375,6 +1233,10 @@ impl GuiApp {
             self.settings.taskbar_auto_hide_before_activation = choices
                 .taskbar_auto_hide
                 .then(app::taskbar_auto_hide_enabled);
+            // Saved with the recovery record, so a crash still restores the
+            // user's own icons and background rather than forcing them on.
+            self.settings.desktop_before_activation =
+                Some(app::desktop_look(choices.toggle_options()));
             self.settings.pending_resolution = pending_resolution_for_mode(
                 true,
                 choices.changes_driver_resolution(),
@@ -1387,13 +1249,17 @@ impl GuiApp {
                 self.settings.gaming_mode_active = false;
                 self.settings.active_mode_features = None;
                 self.settings.taskbar_auto_hide_before_activation = None;
+                self.settings.desktop_before_activation = None;
                 self.settings.pending_resolution = previous_pending_resolution;
                 self.settings.driver_restore = previous_driver_restore;
                 self.settings.output_before_activation = previous_output_snapshot;
                 self.settings.primary_before_activation = previous_primary;
-                self.errors.push(format!(
-                    "Gaming Mode was not activated because its recovery state could not be saved: {error}"
-                ));
+                push_unique_error(
+                    &mut self.errors,
+                    format!(
+                        "Gaming Mode was not activated because its recovery state could not be saved: {error}"
+                    ),
+                );
                 self.begin_fixed_size_settle(context);
                 return;
             }
@@ -1404,6 +1270,7 @@ impl GuiApp {
             app::restore(
                 choices.toggle_options(),
                 self.settings.taskbar_auto_hide_before_activation,
+                self.settings.desktop_before_activation.unwrap_or_default(),
             )
         } else {
             app::activate(choices.toggle_options())
@@ -1417,6 +1284,7 @@ impl GuiApp {
             let game_exe = self.selected_game_exe();
             let mut windows = layout::capture(only);
             windows.minimize(game_exe.as_deref().map(Path::new));
+            windows.save();
             self.window_layout = Some(windows);
         }
         if choices.make_monitor_primary {
@@ -1474,14 +1342,15 @@ impl GuiApp {
             );
             if let Some(pending) = self.settings.pending_resolution {
                 let target = pending.target;
-                self.pending_resolution = Some((
+                self.hold_pending_resolution(
                     pending,
                     format!("The saved resolution change to {target} still needs to be retried."),
-                ));
+                );
             }
         } else {
             if was_enabled {
                 let original_taskbar_auto_hide = self.settings.taskbar_auto_hide_before_activation;
+                let original_look = self.settings.desktop_before_activation.take();
                 let previous_pending_resolution = self.settings.pending_resolution;
                 let original_output_snapshot = self.settings.output_before_activation.clone();
                 let original_primary = self.settings.primary_before_activation.take();
@@ -1505,6 +1374,7 @@ impl GuiApp {
                     self.settings.gaming_mode_active = true;
                     self.settings.active_mode_features = Some(choices.clone());
                     self.settings.taskbar_auto_hide_before_activation = original_taskbar_auto_hide;
+                    self.settings.desktop_before_activation = original_look;
                     self.settings.pending_resolution = previous_pending_resolution;
                     self.settings.output_before_activation = original_output_snapshot;
                     self.settings.primary_before_activation = original_primary;
@@ -1532,7 +1402,9 @@ impl GuiApp {
         }
 
         // Keeps a failed trial revert reported above.
-        self.errors.extend(errors);
+        for error in errors {
+            push_unique_error(&mut self.errors, error);
+        }
         self.refresh_resolution_tool();
         if let Err(error) = self.persist_mode_state(frame) {
             push_unique_error(
@@ -1560,8 +1432,21 @@ impl GuiApp {
         };
         match self.apply_profile_resolution(pending) {
             Ok(()) => self.settings.pending_resolution = None,
-            Err(error) => self.pending_resolution = Some((pending, error)),
+            Err(error) => self.hold_pending_resolution(pending, error),
         }
+    }
+
+    /// Shows a resolution change that still needs a retry, and logs its reason
+    /// once: a retry failing the same way again is not logged again.
+    fn hold_pending_resolution(&mut self, pending: PendingResolution, error: String) {
+        let current = self
+            .pending_resolution
+            .as_ref()
+            .map(|(_, shown)| shown.as_str());
+        if bgd_logic::is_new_message(current, &error) {
+            crate::journal::error(&error);
+        }
+        self.pending_resolution = Some((pending, error));
     }
 
     fn begin_fixed_size_settle(&mut self, context: &egui::Context) {
@@ -1581,6 +1466,19 @@ impl GuiApp {
         }
     }
 
+    /// The tray's Quit: restores Desktop Mode first, and stays open if that fails
+    /// so the error can be read and retried.
+    fn quit_from_tray(&mut self, context: &egui::Context, frame: &mut eframe::Frame) {
+        if self.settings.gaming_mode_active {
+            self.toggle_mode(context, frame);
+            if self.settings.gaming_mode_active || self.pending_resolution.is_some() {
+                return;
+            }
+        }
+        self.quitting = true;
+        context.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
     fn request_mode_toggle(&mut self, context: &egui::Context, now: f64) {
         self.request_mode_toggle_with_resolution(context, now, true);
     }
@@ -1591,8 +1489,19 @@ impl GuiApp {
         now: f64,
         change_resolution: bool,
     ) {
-        if self.mode_transition.is_some() || self.quit_running {
-            return;
+        match bgd_logic::toggle_request(self.mode_transition.is_some(), self.cleanup_running) {
+            bgd_logic::ToggleRequest::Start => {}
+            bgd_logic::ToggleRequest::Ignore => return,
+            bgd_logic::ToggleRequest::Queue => {
+                // Before the background freeze, this press would have waited in
+                // the queue; dropping it left the hotkey looking dead.
+                self.toggle_after_cleanup = Some(change_resolution);
+                const WAITING: &str = " The mode switch follows when this finishes.";
+                if !self.apps_note.ends_with(WAITING) {
+                    self.apps_note.push_str(WAITING);
+                }
+                return;
+            }
         }
         if !self.settings.gaming_mode_active
             && self
@@ -1658,9 +1567,7 @@ impl GuiApp {
             Ok(()) => self.tray_icon_state = state,
             Err(error) => {
                 let message = format!("Could not update the system-tray status icon: {error}");
-                if !self.errors.contains(&message) {
-                    self.errors.push(message);
-                }
+                push_unique_error(&mut self.errors, message);
             }
         }
     }
@@ -1681,7 +1588,25 @@ impl GuiApp {
             }
             self.tray_profile_labels = labels;
         }
-        if !rebuilt && state == self.tray_menu_state {
+        // Windows flips a check item on every click, so the marks are reasserted
+        // from the selection each frame rather than trusted.
+        if !self.tray_profile_labels.is_empty() {
+            for (index, item) in self.tray_profile_items.iter().enumerate() {
+                let checked = tray_profile_checked(index, self.settings.selected_profile);
+                if item.is_checked() != checked {
+                    item.set_checked(checked);
+                }
+            }
+        }
+        let hotkey = self
+            .exit_hotkey
+            .is_some()
+            .then(|| self.restore_hotkey().to_string());
+        let tooltip = tray_tooltip(state, hotkey.as_deref());
+        if tooltip != self.tray_tooltip && self.tray_icon.set_tooltip(Some(&tooltip)).is_ok() {
+            self.tray_tooltip = tooltip;
+        }
+        if !rebuilt && state == self.tray_menu_state && hotkey == self.tray_hotkey_hint {
             return;
         }
 
@@ -1692,7 +1617,12 @@ impl GuiApp {
             }
         }
         let (label, enabled) = tray_mode_menu_presentation(state);
+        let label = match &hotkey {
+            Some(keys) if matches!(state, ModeVisualState::Gaming) => format!("{label}  ({keys})"),
+            _ => label,
+        };
         self.tray_mode_item.set_text(label);
+        self.tray_hotkey_hint = hotkey;
         self.tray_mode_item.set_enabled(enabled);
         self.tray_mode_without_resolution_item.set_enabled(desktop);
         self.tray_taskbar_item
@@ -1702,7 +1632,22 @@ impl GuiApp {
 
     /// Gaming Mode may auto-hide the taskbar; this brings it back for now (it
     /// docks at the bottom of the screen area) and hides it again on a second press.
+    /// Auto-hide as Explorer reported it within the last two seconds.
+    fn taskbar_auto_hides(&mut self) -> bool {
+        const FRESH: Duration = Duration::from_secs(2);
+        let now = Instant::now();
+        match self.taskbar_auto_hide_seen {
+            Some((at, hides)) if now.duration_since(at) < FRESH => hides,
+            _ => {
+                let hides = app::taskbar_auto_hide_enabled();
+                self.taskbar_auto_hide_seen = Some((now, hides));
+                hides
+            }
+        }
+    }
+
     fn toggle_taskbar_access(&mut self) {
+        self.taskbar_auto_hide_seen = None;
         if self.taskbar_access {
             self.end_taskbar_access();
         } else if app::taskbar_auto_hide_enabled() {
@@ -1714,6 +1659,7 @@ impl GuiApp {
 
     /// Puts auto-hide back after a temporary Show taskbar. Idempotent.
     fn end_taskbar_access(&mut self) {
+        self.taskbar_auto_hide_seen = None;
         if std::mem::take(&mut self.taskbar_access) {
             app::set_taskbar_auto_hide_enabled(true);
             self.tray_taskbar_item.set_text(taskbar_access_label(false));
@@ -1726,6 +1672,55 @@ impl GuiApp {
             self.settings.gaming_monitor_id.as_deref(),
         )
         .cloned()
+    }
+
+    /// The saved restore hotkey; a value that no longer parses means the default.
+    fn restore_hotkey(&self) -> hotkey::Hotkey {
+        bgd_logic::hotkey::restore_hotkey_or_default(&self.settings.restore_hotkey)
+    }
+
+    /// Validates and saves the typed hotkey. In Desktop Mode it is tried once so
+    /// a combination another app owns is reported now, not mid-game; in Gaming
+    /// Mode the live registration is replaced.
+    fn apply_hotkey_draft(&mut self) {
+        let keys = match bgd_logic::hotkey::parse_hotkey(&self.hotkey_draft) {
+            Ok(keys) => keys,
+            Err(error) => {
+                push_unique_error(&mut self.errors, format!("Restore hotkey: {error}"));
+                self.hotkey_draft = self.restore_hotkey().to_string();
+                return;
+            }
+        };
+        remove_errors_containing(&mut self.errors, "Restore hotkey:");
+        let label = keys.to_string();
+        self.hotkey_draft.clone_from(&label);
+        if label == self.restore_hotkey().to_string() && self.settings.restore_hotkey == label {
+            return;
+        }
+        let previous = self.restore_hotkey().to_string();
+        remove_errors_containing(&mut self.errors, &hotkey_in_use_message(&previous));
+        self.settings.restore_hotkey = label.clone();
+        if bgd_logic::hotkey::hotkey_wanted(
+            self.settings.gaming_mode_active,
+            self.settings.hotkey_enters_gaming,
+        ) {
+            // Held now: swap the live registration; a conflict is reported by the sync.
+            self.exit_hotkey = None;
+            self.exit_hotkey_tried = false;
+        } else if hotkey::ExitHotkey::register(keys, || {}).is_none() {
+            push_unique_error(&mut self.errors, hotkey_in_use_message(&label));
+        }
+    }
+
+    /// A Gaming Mode display was chosen but is not attached now. An empty list
+    /// means enumeration failed, which is not the same as unplugged.
+    fn gaming_monitor_missing(&self) -> bool {
+        let monitors = display::monitors();
+        !monitors.is_empty()
+            && bgd_logic::saved_monitor_missing(
+                self.settings.gaming_monitor_id.as_deref(),
+                monitors.iter().map(|monitor| monitor.id.as_str()),
+            )
     }
 
     /// The current primary monitor's id, when the chosen monitor is another one.
@@ -1932,12 +1927,14 @@ impl GuiApp {
         let started = match game::start(&exe, target) {
             Ok(started) => started,
             Err(error) => {
-                self.errors.push(error);
+                push_unique_error(&mut self.errors, error);
                 return;
             }
         };
         let pid = started.pid;
-        self.errors.extend(started.warning);
+        if let Some(warning) = started.warning {
+            push_unique_error(&mut self.errors, warning);
+        }
         self.active_game = Some(game::Session::new(
             Some(exe),
             started.root,
@@ -1946,8 +1943,7 @@ impl GuiApp {
         self.manual_game = None;
         self.next_boost_check = Instant::now();
         self.auto_freeze_applied = false;
-        self.observed_game = None;
-        self.missing_game_polls = 0;
+        self.game_watch = bgd_logic::boost::GameWatch::default();
         self.tuned_games.clear();
         self.last_ac_status = None;
         let sender = self.game_exit_sender.clone();
@@ -1961,28 +1957,38 @@ impl GuiApp {
             let _ = sender.send(pid);
             context.request_repaint();
         }) {
-            Ok(()) => {
-                self.watched_pid = Some(pid);
-                self.game_undo = started.undo;
-            }
-            Err(error) => self.errors.push(error),
+            Ok(()) => self.watched_pid = Some(pid),
+            Err(error) => push_unique_error(&mut self.errors, error),
+        }
+        // Keep the undo even when the process cannot be watched, so Desktop Mode
+        // can still put the frame back. Dropping it here leaves the window borderless.
+        self.game_undo = started.undo;
+        if let (Some(undo), Some(root)) = (&self.game_undo, started.root) {
+            undo.persist(root);
         }
     }
 
     /// Holds the exit hotkey exactly while Gaming Mode is on; a combination another
     /// app owns is tried once per Gaming Mode session, not every frame.
     fn sync_exit_hotkey(&mut self, context: &egui::Context) {
-        if !self.settings.gaming_mode_active {
+        if !bgd_logic::hotkey::hotkey_wanted(
+            self.settings.gaming_mode_active,
+            self.settings.hotkey_enters_gaming,
+        ) {
             self.exit_hotkey = None;
             self.exit_hotkey_tried = false;
         } else if !self.exit_hotkey_tried {
             self.exit_hotkey_tried = true;
             let sender = self.exit_press_sender.clone();
             let context = context.clone();
-            self.exit_hotkey = hotkey::ExitHotkey::register(move || {
+            let keys = self.restore_hotkey();
+            self.exit_hotkey = hotkey::ExitHotkey::register(keys, move || {
                 let _ = sender.send(());
                 context.request_repaint();
             });
+            if self.exit_hotkey.is_none() {
+                push_unique_error(&mut self.errors, hotkey_in_use_message(&keys.to_string()));
+            }
         }
     }
 
@@ -1993,10 +1999,10 @@ impl GuiApp {
         let Some(features) = self.settings.active_mode_features.as_ref() else {
             return;
         };
-        let auto_freeze = features.auto_freeze && !self.auto_freeze_applied;
+        let auto_freeze = features.auto_freeze;
         let priority = features.boost_performance;
         let power = features.performance_power_on_ac;
-        if self.mode_transition.is_some() || self.quit_running {
+        if self.mode_transition.is_some() || self.cleanup_running {
             return;
         }
         const INTERVAL: Duration = Duration::from_secs(2);
@@ -2009,26 +2015,19 @@ impl GuiApp {
         context.request_repaint_after(INTERVAL);
         let resolved = game.resolve();
         let owner = resolved.window_owner;
-        let stable_owner =
-            owner.is_some() && owner == self.observed_game && self.missing_game_polls == 0;
-        if let Some(owner) = owner {
-            self.observed_game = Some(owner);
-            self.missing_game_polls = 0;
-        } else if self
-            .observed_game
-            .is_some_and(|game| game::ProcessIdentity::read(game.pid) != Some(game))
-        {
-            self.missing_game_polls += 1;
-            if self.missing_game_polls >= 2 {
-                self.request_mode_toggle(context, animation_time);
-                return;
-            }
+        // Only read when the window is gone: a minimized game still owns the
+        // boost until its process exits.
+        let observed_alive = owner.is_none()
+            && self
+                .game_watch
+                .observed
+                .is_some_and(|game| game::ProcessIdentity::read(game.pid) == Some(game));
+        let tick = self.game_watch.tick(owner, observed_alive);
+        if tick.gone {
+            self.request_mode_toggle(context, animation_time);
+            return;
         }
-        // A minimized game still owns the boost until its process exits.
-        let running = owner.or_else(|| {
-            self.observed_game
-                .filter(|game| game::ProcessIdentity::read(game.pid) == Some(*game))
-        });
+        let running = tick.running;
         if priority {
             // The exe that was started and the exe that actually runs are often not
             // the same (a launcher hands off to the real game), so raise every
@@ -2038,9 +2037,10 @@ impl GuiApp {
                     push_unique_error(&mut self.errors, error);
                 }
             }
-            if resolved.family.is_empty()
-                && !self.tuned_games.is_empty()
-                && let Err(error) = perf::release_priority()
+            if bgd_logic::boost::release_priority_due(
+                resolved.family.is_empty(),
+                self.tuned_games.is_empty(),
+            ) && let Err(error) = perf::release_priority()
             {
                 push_unique_error(&mut self.errors, error);
             }
@@ -2048,7 +2048,9 @@ impl GuiApp {
         }
         if power {
             let on_ac = running.is_some() && perf::on_ac_power();
-            if self.last_ac_status != Some(on_ac) {
+            if let Some(on_ac) =
+                bgd_logic::boost::power_change(self.last_ac_status, running.is_some(), on_ac)
+            {
                 let result = if on_ac {
                     perf::power_high()
                 } else {
@@ -2060,16 +2062,20 @@ impl GuiApp {
                 self.last_ac_status = Some(on_ac);
             }
         }
-        if auto_freeze && stable_owner {
+        if bgd_logic::boost::auto_freeze_due(auto_freeze, self.auto_freeze_applied, tick.stable) {
             self.auto_freeze_applied = true;
             if self.frozen_apps == 0 {
-                let result = self.cleanup_scope().and_then(|only| {
-                    boost::suspend_others(&game, only, &self.settings.quit_keep, true)
-                });
-                match result {
-                    Ok(count) => {
-                        self.frozen_apps = count;
-                        self.apps_note = format!("Auto-freeze paused {}.", app_count(count));
+                match self.cleanup_scope() {
+                    Ok(only) => {
+                        let keep = self.settings.quit_keep.clone();
+                        self.spawn_cleanup(
+                            context,
+                            "Auto-freeze is pausing other apps...",
+                            move || CleanupOutcome::Freeze {
+                                result: boost::suspend_others(&game, only, &keep, true),
+                                auto: true,
+                            },
+                        );
                     }
                     Err(error) => self.apps_note = error,
                 }
@@ -2102,7 +2108,7 @@ impl GuiApp {
         self.manual_game = None;
         self.cleanup_prompt = None;
         game::stop_guarding();
-        if let Some(undo) = self.game_undo.take() {
+        if let Some(undo) = self.game_undo.take().or_else(game::load_saved_frame) {
             undo.apply();
         }
     }
@@ -2114,6 +2120,15 @@ impl GuiApp {
                 .into_iter()
                 .find(|monitor| monitor.id == restore.monitor_id)
                 .ok_or("Reconnect the Gaming Mode display to finish the resolution change.")?,
+            // Without an exact record the desktop size would otherwise go to
+            // whichever monitor stands in for an unplugged Gaming display.
+            None if pending.profile == ResolutionProfile::Desktop
+                && self.gaming_monitor_missing() =>
+            {
+                return Err(
+                    "Reconnect the Gaming Mode display to finish the resolution change.".to_owned(),
+                );
+            }
             None => self
                 .target_monitor()
                 .ok_or("The Gaming Mode display is unavailable.")?,
@@ -2356,7 +2371,7 @@ impl GuiApp {
     fn show_mode_button(&mut self, ui: &mut egui::Ui, state: ModeVisualState) {
         let (mut label, spinner) = mode_button_presentation(state);
         if matches!(state, ModeVisualState::Gaming) && self.exit_hotkey.is_some() {
-            label = format!("{label}  ({})", hotkey::LABEL);
+            label = format!("{label}  ({})", self.restore_hotkey());
         }
 
         let enabled = mode_button_enabled(state);
@@ -2708,17 +2723,19 @@ impl GuiApp {
                 self.pending_resolution = None;
             }
             if let Err(error) = self.persist_mode_state(frame) {
-                self.errors.push(format!(
-                    "Could not save the updated Gaming resolution: {error}"
-                ));
+                push_unique_error(
+                    &mut self.errors,
+                    format!("Could not save the updated Gaming resolution: {error}"),
+                );
             }
         }
         if self.settings.gaming_output_device_id != previous_output_device {
             self.errors.clear();
             if let Err(error) = self.persist_mode_state(frame) {
-                self.errors.push(format!(
-                    "Could not save the updated Gaming audio output: {error}"
-                ));
+                push_unique_error(
+                    &mut self.errors,
+                    format!("Could not save the updated Gaming audio output: {error}"),
+                );
             }
         }
     }
@@ -2742,7 +2759,7 @@ impl GuiApp {
         let frozen = self.frozen_apps > 0;
         let mut action = None;
         let mut resume = false;
-        ui.add_enabled_ui(self.mode_transition.is_none() && !self.quit_running, |ui| {
+        ui.add_enabled_ui(self.mode_transition.is_none() && !self.cleanup_running, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = GAP;
                 let label = if frozen { "Resume frozen apps" } else { "Freeze other apps" };
@@ -2866,7 +2883,7 @@ impl GuiApp {
         require_game: bool,
         context: &egui::Context,
     ) {
-        if self.mode_transition.is_some() || self.quit_running {
+        if self.mode_transition.is_some() || self.cleanup_running {
             return;
         }
         let only = match self.cleanup_scope() {
@@ -2876,37 +2893,81 @@ impl GuiApp {
                 return;
             }
         };
-        let keep = &self.settings.quit_keep;
+        let keep = self.settings.quit_keep.clone();
         match action {
             CleanupAction::Trim => {
-                self.apps_note = boost::free_memory(&game, keep, require_game)
-                    .map_or_else(|error| error, |report| memory_note(&report))
+                self.spawn_cleanup(context, "Freeing memory...", move || {
+                    CleanupOutcome::Trim(boost::free_memory(&game, &keep, require_game))
+                });
             }
-            CleanupAction::Freeze => match boost::suspend_others(&game, only, keep, require_game) {
-                Ok(count) => {
-                    self.frozen_apps = count;
-                    self.apps_note = format!("Froze {}.", app_count(count));
-                }
-                Err(error) => self.apps_note = error,
-            },
+            CleanupAction::Freeze => {
+                self.spawn_cleanup(context, "Freezing other apps...", move || {
+                    CleanupOutcome::Freeze {
+                        result: boost::suspend_others(&game, only, &keep, require_game),
+                        auto: false,
+                    }
+                });
+            }
             CleanupAction::Quit => {
                 if let Err(error) = boost::resume_all() {
                     self.apps_note = error;
                     return;
                 }
                 self.frozen_apps = 0;
-                self.quit_running = true;
-                self.apps_note =
-                    "Asking other apps to close, then forcing the rest...".to_owned();
-                let keep = keep.clone();
-                let (sender, context) = (self.quit_sender.clone(), context.clone());
-                thread::spawn(move || {
-                    let report = boost::close_others(&game, only, &keep, require_game);
-                    let _ = sender.send(report);
-                    context.request_repaint();
-                });
+                self.spawn_cleanup(
+                    context,
+                    "Asking other apps to close, then forcing the rest...",
+                    move || {
+                        CleanupOutcome::Quit(boost::close_others(&game, only, &keep, require_game))
+                    },
+                );
             }
         }
+    }
+
+    /// Runs a cleanup off the UI thread: walking and trimming or pausing every
+    /// process can take long enough on a busy machine to freeze the window.
+    /// While it runs, mode switches and other cleanups wait (`cleanup_running`),
+    /// so Desktop Mode cannot resume apps that are still being frozen.
+    fn spawn_cleanup(
+        &mut self,
+        context: &egui::Context,
+        note: &str,
+        work: impl FnOnce() -> CleanupOutcome + Send + 'static,
+    ) {
+        self.cleanup_running = true;
+        self.apps_note = note.to_owned();
+        let (sender, context) = (self.cleanup_sender.clone(), context.clone());
+        thread::spawn(move || {
+            let _ = sender.send(work());
+            context.request_repaint();
+        });
+    }
+
+    fn finish_cleanup(&mut self, outcome: CleanupOutcome) {
+        self.cleanup_running = false;
+        self.apps_note = match outcome {
+            CleanupOutcome::Quit(report) => {
+                report.map_or_else(|error| error, |report| quit_note(&report))
+            }
+            CleanupOutcome::Trim(report) => {
+                report.map_or_else(|error| error, |report| memory_note(&report))
+            }
+            CleanupOutcome::Freeze {
+                result: Ok(count),
+                auto,
+            } => {
+                self.frozen_apps = count;
+                if auto {
+                    format!("Auto-freeze paused {}.", app_count(count))
+                } else {
+                    format!("Froze {}.", app_count(count))
+                }
+            }
+            CleanupOutcome::Freeze {
+                result: Err(error), ..
+            } => error,
+        };
     }
 
     fn show_keep_list(&mut self, ui: &mut egui::Ui) -> bool {
@@ -3302,6 +3363,34 @@ impl GuiApp {
 
         accent_checkbox(ui, &mut self.settings.sounds_enabled, "Enable sounds");
 
+        if self.hotkey_draft.is_empty() {
+            self.hotkey_draft = self.restore_hotkey().to_string();
+        }
+        let hotkey_response = ui
+            .horizontal(|ui| {
+                ui.label(RichText::new("Restore hotkey").color(TEXT_MUTED));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.hotkey_draft)
+                        .desired_width(150.0)
+                        .hint_text(bgd_logic::hotkey::DEFAULT_RESTORE_HOTKEY),
+                )
+                .on_hover_text(
+                    "Leaves Gaming Mode from a full-screen game. Ctrl, Alt or Win plus a letter, digit or F1–F24.",
+                )
+            })
+            .inner;
+        if hotkey_response.lost_focus() {
+            self.apply_hotkey_draft();
+        }
+        // No re-registration here: the next frame's sync takes the hotkey when it
+        // becomes wanted and releases it when it no longer is. Dropping a held one
+        // only to take it straight back risked a false "in use" message.
+        accent_checkbox(
+            ui,
+            &mut self.settings.hotkey_enters_gaming,
+            "The hotkey also starts Gaming Mode with the selected game",
+        );
+
         let previous_transparency = self.settings.window_transparency;
         let transparency_response =
             window_transparency_slider(ui, &mut self.settings.window_transparency);
@@ -3376,17 +3465,17 @@ impl GuiApp {
                         self.pending_resolution = None;
                         if let Err(error) = self.persist_mode_state(frame) {
                             self.settings.pending_resolution = Some(pending);
-                            self.pending_resolution = Some((
+                            self.hold_pending_resolution(
                                 pending,
                                 format!(
                                     "The resolution was applied, but its completion could not be saved: {error}"
                                 ),
-                            ));
+                            );
                         }
                     }
                     Err(error) => {
                         self.settings.pending_resolution = Some(pending);
-                        self.pending_resolution = Some((pending, error));
+                        self.hold_pending_resolution(pending, error);
                     }
                 }
                 self.begin_fixed_size_settle(ui.ctx());
@@ -3503,6 +3592,17 @@ impl eframe::App for GuiApp {
     fn logic(&mut self, context: &egui::Context, frame: &mut eframe::Frame) {
         self.reapply_window_transparency_after_show(context, frame);
 
+        if self.restore_after_crash {
+            self.restore_after_crash = false;
+            if self.settings.gaming_mode_active {
+                self.toggle_mode(context, frame);
+                if !self.settings.gaming_mode_active {
+                    self.apps_note =
+                        "Restored Desktop Mode after an interrupted switch.".to_owned();
+                }
+            }
+        }
+
         let now = context.input(|input| input.time);
 
         while let Ok(command) = self.tray_commands.try_recv() {
@@ -3540,17 +3640,24 @@ impl eframe::App for GuiApp {
                     }
                 }
                 TrayCommand::Quit => {
-                    if self.quit_running || self.mode_transition.is_some() {
-                        continue;
-                    }
-                    if self.settings.gaming_mode_active {
-                        self.toggle_mode(context, frame);
-                        if self.settings.gaming_mode_active || self.pending_resolution.is_some() {
-                            continue;
+                    match bgd_logic::quit_step(self.mode_transition.is_some(), self.cleanup_running)
+                    {
+                        bgd_logic::QuitStep::Wait => {
+                            // Dropping it left Quit looking broken during the
+                            // five seconds of "Quit other apps".
+                            self.quit_after_busy = true;
+                            self.toggle_after_cleanup = None;
+                            const WAITING: &str = " Quitting when this finishes.";
+                            if !self.apps_note.ends_with(WAITING) {
+                                self.apps_note.push_str(WAITING);
+                            }
                         }
+                        bgd_logic::QuitStep::CancelSwitch => {
+                            self.clear_mode_transition();
+                            self.quit_from_tray(context, frame);
+                        }
+                        bgd_logic::QuitStep::Now => self.quit_from_tray(context, frame),
                     }
-                    self.quitting = true;
-                    context.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
         }
@@ -3567,12 +3674,17 @@ impl eframe::App for GuiApp {
         }
 
         // Quitting the followed game ends Gaming Mode on its own.
-        while !self.quit_running
-            && let Ok(pid) = self.game_exits.try_recv()
-        {
-            if self.watched_pid == Some(pid) {
-                self.watched_pid = None;
-                if self.settings.gaming_mode_active {
+        while let Ok(pid) = self.game_exits.try_recv() {
+            match bgd_logic::game_exit_action(
+                self.settings.gaming_mode_active,
+                self.mode_transition.is_some() || self.cleanup_running,
+                self.watched_pid,
+                pid,
+            ) {
+                bgd_logic::ExitAction::Ignore => {}
+                bgd_logic::ExitAction::Defer => self.deferred_game_exit = Some(pid),
+                bgd_logic::ExitAction::StartRestore => {
+                    self.watched_pid = None;
                     self.request_mode_toggle(context, now);
                 }
             }
@@ -3582,18 +3694,29 @@ impl eframe::App for GuiApp {
             self.shortcut_finished(context, event);
         }
 
-        while let Ok(report) = self.quit_reports.try_recv() {
-            self.quit_running = false;
-            self.apps_note = match report {
-                Ok(report) => quit_note(&report),
-                Err(error) => error,
-            };
+        while let Ok(outcome) = self.cleanup_reports.try_recv() {
+            self.finish_cleanup(outcome);
+        }
+        if self.quit_after_busy {
+            // Quitting restores Desktop Mode itself; a queued switch would only
+            // be undone again.
+            self.toggle_after_cleanup = None;
+        }
+        if !self.cleanup_running
+            && let Some(change_resolution) = self.toggle_after_cleanup.take()
+        {
+            self.request_mode_toggle_with_resolution(context, now, change_resolution);
         }
 
         self.sync_session_boost(context, now);
         self.sync_exit_hotkey(context);
         while self.exit_presses.try_recv().is_ok() {
-            if self.settings.gaming_mode_active {
+            // In Desktop Mode (opt-in) this starts the selected game's Gaming Mode.
+            if bgd_logic::hotkey::press_switches_mode(
+                self.settings.gaming_mode_active,
+                self.settings.hotkey_enters_gaming,
+                self.mode_transition.is_some(),
+            ) {
                 self.request_mode_toggle(context, now);
             }
         }
@@ -3615,19 +3738,34 @@ impl eframe::App for GuiApp {
         let mut gaming_mode = self.settings.gaming_mode_active;
 
         if let Some(transition) = self.mode_transition {
-            match (gaming_mode, transition) {
-                (false, ModeTransitionState::EnterPressed(clicked_at))
-                    if mode_button_click_animation_finished(clicked_at, now) =>
-                {
+            let phase = match transition {
+                ModeTransitionState::EnterPressed(at) => bgd_logic::SwitchPhase::EnterPressed(at),
+                ModeTransitionState::ApplyingGaming(at) => {
+                    bgd_logic::SwitchPhase::ApplyingGaming(at)
+                }
+                ModeTransitionState::RestorePressed(at) => {
+                    bgd_logic::SwitchPhase::RestorePressed(at)
+                }
+                ModeTransitionState::ApplyingDesktop(at) => {
+                    bgd_logic::SwitchPhase::ApplyingDesktop(at)
+                }
+            };
+            match bgd_logic::switch_step(
+                gaming_mode,
+                phase,
+                now,
+                MODE_BUTTON_CLICK_ANIMATION_SECONDS,
+            ) {
+                bgd_logic::SwitchStep::RepaintSoon => {
+                    context.request_repaint_after(Duration::from_millis(16));
+                }
+                bgd_logic::SwitchStep::ShowActivating(clicked_at) => {
                     // Render "Activating..." before running the synchronous
                     // Windows actions on the following frame.
                     self.mode_transition = Some(ModeTransitionState::ApplyingGaming(clicked_at));
                     context.request_repaint();
                 }
-                (false, ModeTransitionState::EnterPressed(_)) => {
-                    context.request_repaint_after(Duration::from_millis(16));
-                }
-                (false, ModeTransitionState::ApplyingGaming(_)) => {
+                bgd_logic::SwitchStep::ApplyGaming => {
                     self.clear_mode_transition();
                     self.toggle_mode(context, frame);
                     gaming_mode = self.settings.gaming_mode_active;
@@ -3635,24 +3773,41 @@ impl eframe::App for GuiApp {
                         self.launch_selected_game(context);
                     }
                 }
-                (true, ModeTransitionState::RestorePressed(clicked_at))
-                    if mode_button_click_animation_finished(clicked_at, now) =>
-                {
+                bgd_logic::SwitchStep::ShowRestoring(clicked_at) => {
                     // As with activation, render "Restoring..." before the
                     // synchronous restore work begins on the following frame.
                     self.mode_transition = Some(ModeTransitionState::ApplyingDesktop(clicked_at));
                     context.request_repaint();
                 }
-                (true, ModeTransitionState::RestorePressed(_)) => {
-                    context.request_repaint_after(Duration::from_millis(16));
-                }
-                (true, ModeTransitionState::ApplyingDesktop(_)) => {
+                bgd_logic::SwitchStep::ApplyDesktop => {
                     self.clear_mode_transition();
                     self.toggle_mode(context, frame);
                     gaming_mode = self.settings.gaming_mode_active;
                 }
-                // A stale transition no longer matches the persisted mode.
-                _ => self.clear_mode_transition(),
+                bgd_logic::SwitchStep::Drop => self.clear_mode_transition(),
+            }
+        }
+
+        if self.quit_after_busy && !self.cleanup_running {
+            self.quit_after_busy = false;
+            self.clear_mode_transition();
+            self.quit_from_tray(context, frame);
+            gaming_mode = self.settings.gaming_mode_active;
+        }
+
+        if let Some(pid) = self.deferred_game_exit.take() {
+            match bgd_logic::game_exit_action(
+                gaming_mode,
+                self.mode_transition.is_some() || self.cleanup_running,
+                self.watched_pid,
+                pid,
+            ) {
+                bgd_logic::ExitAction::StartRestore => {
+                    self.watched_pid = None;
+                    self.request_mode_toggle(context, now);
+                }
+                bgd_logic::ExitAction::Defer => self.deferred_game_exit = Some(pid),
+                bgd_logic::ExitAction::Ignore => {}
             }
         }
 
@@ -3712,7 +3867,7 @@ impl eframe::App for GuiApp {
             }))
             .show(ui, |ui| {
                 self.show_mode_button(ui, state);
-                if gaming_mode && (self.taskbar_access || app::taskbar_auto_hide_enabled()) {
+                if gaming_mode && (self.taskbar_access || self.taskbar_auto_hides()) {
                     ui.add_space(6.0);
                     let size = Vec2::new(ui.available_width(), 34.0);
                     let label = taskbar_access_label(self.taskbar_access);
@@ -3803,10 +3958,21 @@ fn native_window_handle(window: &impl raw_window_handle::HasWindowHandle) -> Opt
     }
 }
 
+/// What a background cleanup reports back to the UI thread.
+enum CleanupOutcome {
+    Quit(Result<boost::QuitReport, String>),
+    Trim(Result<boost::MemoryReport, String>),
+    Freeze {
+        result: Result<usize, String>,
+        auto: bool,
+    },
+}
+
 fn push_unique_error(errors: &mut Vec<String>, error: String) {
     if !errors.contains(&error) {
-        errors.push(error);
+        crate::journal::error(&error);
     }
+    bgd_logic::push_unique(errors, error);
 }
 
 fn remove_errors_containing(errors: &mut Vec<String>, fragment: &str) {
@@ -3911,11 +4077,12 @@ fn tray_profile_labels(profiles: &[GameProfile]) -> Vec<String> {
 }
 
 /// The tray's saved-game entries; clicking one starts Gaming Mode for it.
-fn tray_profile_items(labels: &[String], enabled: bool) -> Vec<MenuItem> {
+fn tray_profile_items(labels: &[String], enabled: bool) -> Vec<CheckMenuItem> {
     if labels.is_empty() {
-        return vec![MenuItem::with_id(
+        return vec![CheckMenuItem::with_id(
             TRAY_NO_PROFILES_ID,
             "No saved games yet",
+            false,
             false,
             None,
         )];
@@ -3924,14 +4091,25 @@ fn tray_profile_items(labels: &[String], enabled: bool) -> Vec<MenuItem> {
         .iter()
         .enumerate()
         .map(|(index, label)| {
-            MenuItem::with_id(
+            CheckMenuItem::with_id(
                 format!("{TRAY_PROFILE_ID_PREFIX}{index}"),
-                label,
+                tray_profile_text(label),
                 enabled,
+                false,
                 None,
             )
         })
         .collect()
+}
+
+/// The selected saved game carries the tray check mark.
+fn tray_profile_checked(index: usize, selected: Option<usize>) -> bool {
+    selected == Some(index)
+}
+
+/// A saved game's tray entry says what a click does: select it and switch.
+fn tray_profile_text(label: &str) -> String {
+    format!("Gaming Mode for {label}")
 }
 
 const fn taskbar_access_label(shown: bool) -> &'static str {
@@ -4825,10 +5003,6 @@ fn window_version_label(context: &egui::Context) {
         });
 }
 
-fn mode_button_click_animation_finished(clicked_at: f64, now: f64) -> bool {
-    now - clicked_at >= MODE_BUTTON_CLICK_ANIMATION_SECONDS
-}
-
 fn activating_tray_icon_state(elapsed: f64) -> TrayIconState {
     let phase = (elapsed.max(0.0) / TRAY_BLINK_HALF_PERIOD_SECONDS).floor() as u64;
     if phase.is_multiple_of(2) {
@@ -4847,6 +5021,33 @@ fn tray_mode_menu_presentation(state: ModeVisualState) -> (String, bool) {
         ModeVisualState::RestorePressed => ("Restore Desktop Mode".to_owned(), false),
         ModeVisualState::Restoring => ("Restoring…".to_owned(), false),
     }
+}
+
+/// The tray tooltip says which mode is on, and how to leave Gaming Mode from a
+/// full-screen game.
+fn hotkey_in_use_message(keys: &str) -> String {
+    format!(
+        "{keys} is in use by another app, so it cannot restore the desktop. Choose another restore hotkey or use the tray icon."
+    )
+}
+
+fn tray_tooltip(state: ModeVisualState, hotkey: Option<&str>) -> String {
+    let status = match state {
+        ModeVisualState::Desktop | ModeVisualState::EnterPressed => match hotkey {
+            Some(keys) => format!("Desktop Mode ({keys} starts Gaming Mode)"),
+            None => "Desktop Mode".to_owned(),
+        },
+        ModeVisualState::Activating => "switching to Gaming Mode…".to_owned(),
+        ModeVisualState::Gaming | ModeVisualState::RestorePressed if hotkey.is_some() => {
+            format!(
+                "Gaming Mode ({} restores the desktop)",
+                hotkey.unwrap_or_default()
+            )
+        }
+        ModeVisualState::Gaming | ModeVisualState::RestorePressed => "Gaming Mode".to_owned(),
+        ModeVisualState::Restoring => "restoring Desktop Mode…".to_owned(),
+    };
+    format!("{APP_TITLE}: {status}")
 }
 
 const fn tray_default_command() -> TrayCommand {
@@ -4886,7 +5087,7 @@ fn color_with_alpha(color: Color32, alpha: u8) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eframe::Storage as _;
+    use bgd_logic::model::OutputSnapshot;
 
     #[derive(Default)]
     struct MemoryStorage(std::collections::HashMap<String, String>);
@@ -5128,6 +5329,10 @@ mod tests {
             ["eldenring", "Tom && Jerry", "Profile 3"]
         );
 
+        assert_eq!(tray_profile_text("eldenring"), "Gaming Mode for eldenring");
+        assert!(tray_profile_checked(1, Some(1)));
+        assert!(!tray_profile_checked(0, Some(1)));
+        assert!(!tray_profile_checked(0, None));
         assert_eq!(tray_profile_index("profile:0"), Some(0));
         assert_eq!(tray_profile_index("profile:12"), Some(12));
         assert_eq!(tray_profile_index(TRAY_NO_PROFILES_ID), None);
@@ -5150,34 +5355,20 @@ mod tests {
     #[test]
     fn mode_transition_waits_for_the_button_click_animation() {
         let clicked_at = 10.0;
+        let phase = bgd_logic::SwitchPhase::EnterPressed(clicked_at);
 
-        assert!(!mode_button_click_animation_finished(clicked_at, 10.159));
-        assert!(mode_button_click_animation_finished(clicked_at, 10.160));
+        assert_eq!(
+            bgd_logic::switch_step(false, phase, 10.159, MODE_BUTTON_CLICK_ANIMATION_SECONDS),
+            bgd_logic::SwitchStep::RepaintSoon
+        );
+        assert_eq!(
+            bgd_logic::switch_step(false, phase, 10.160, MODE_BUTTON_CLICK_ANIMATION_SECONDS),
+            bgd_logic::SwitchStep::ShowActivating(clicked_at)
+        );
         assert_eq!(
             MODE_BUTTON_CLICK_ANIMATION_SECONDS,
             crate::sound::WARM_UP_MILLISECONDS as f64 / 1_000.0
         );
-    }
-
-    #[test]
-    fn sounds_are_enabled_by_default() {
-        assert!(Settings::default().sounds_enabled);
-    }
-
-    #[test]
-    fn taskbar_auto_hide_is_enabled_by_default() {
-        assert!(Settings::default().features.taskbar_auto_hide);
-    }
-
-    #[test]
-    fn resolution_changes_are_enabled_by_default() {
-        assert!(Settings::default().features.change_resolution);
-    }
-
-    #[test]
-    fn audio_output_changes_are_opt_in() {
-        assert!(!Settings::default().features.change_output_device);
-        assert!(Settings::default().gaming_output_device_id.is_none());
     }
 
     #[test]
@@ -5227,65 +5418,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_gaming_mode_migrates_to_persisted_state() {
-        let mut settings = Settings {
-            settings_version: 0,
-            active_mode_features: None,
-            ..Settings::default()
-        };
-
-        migrate_settings(&mut settings, true);
-
-        assert_eq!(settings.settings_version, CURRENT_SETTINGS_VERSION);
-        assert!(settings.gaming_mode_active);
-        assert!(settings.active_mode_features.is_some());
-        assert_eq!(settings.taskbar_auto_hide_before_activation, Some(false));
-    }
-
-    #[test]
-    fn legacy_taskbar_state_wins_over_a_stale_action_snapshot() {
-        let mut settings = Settings {
-            settings_version: 0,
-            active_mode_features: Some(FeatureChoices::default()),
-            taskbar_auto_hide_before_activation: Some(false),
-            ..Settings::default()
-        };
-
-        migrate_settings(&mut settings, false);
-
-        assert!(!settings.gaming_mode_active);
-        assert!(settings.active_mode_features.is_none());
-        assert_eq!(settings.taskbar_auto_hide_before_activation, None);
-    }
-
-    #[test]
-    fn settings_without_a_version_are_detected_as_legacy() {
-        let mut storage = MemoryStorage::default();
-        storage.set_string(STORAGE_KEY, "()".to_owned());
-
-        let settings: Settings = eframe::get_value(&storage, STORAGE_KEY).unwrap();
-
-        assert_eq!(settings.settings_version, 0);
-        assert!(settings.features.taskbar_auto_hide);
-    }
-
-    #[test]
-    fn saved_feature_choices_without_resolution_checkbox_keep_legacy_behavior() {
-        let settings: Settings = ron::from_str(
-            "(settings_version:2,features:(taskbar_auto_hide:false,desktop_icons:false,desktop_background:false,minimize_all_windows:false))",
-        )
-        .unwrap();
-
-        assert!(settings.features.change_resolution);
-    }
-
-    #[test]
-    fn saved_boost_apps_choice_from_older_versions_is_ignored() {
-        let settings: Settings =
-            ron::from_str("(settings_version:2,features:(boost_apps:true,single_display:true))")
-                .unwrap();
-
-        assert!(settings.features.single_display);
+    fn app_counts_are_pluralized() {
         assert_eq!(app_count(1), "1 app");
         assert_eq!(app_count(3), "3 apps");
     }
@@ -5325,39 +5458,6 @@ mod tests {
             left: Vec::new(),
         };
         assert_eq!(quit_note(&none), "No other apps to close.");
-    }
-
-    #[test]
-    fn legacy_pending_resolution_is_typed_from_the_persisted_mode() {
-        let mut settings: Settings = ron::from_str(
-            "(settings_version:1,gaming_mode_active:false,pending_resolution_target:Some((width:3440,height:1440)))",
-        )
-        .unwrap();
-
-        migrate_settings(&mut settings, true);
-
-        assert_eq!(settings.settings_version, CURRENT_SETTINGS_VERSION);
-        assert_eq!(
-            settings.pending_resolution,
-            Some(PendingResolution::desktop(Resolution::new(3440, 1440)))
-        );
-        assert!(settings.legacy_pending_resolution_target.is_none());
-    }
-
-    #[test]
-    fn legacy_durable_pending_resolution_migrates_and_updates_its_version() {
-        let mut state: DurableModeState = ron::from_str(
-            "(version:1,active:true,pending_resolution_target:Some((width:2560,height:1440)))",
-        )
-        .unwrap();
-
-        assert!(migrate_durable_mode_state(&mut state).unwrap());
-        assert_eq!(state.version, CURRENT_MODE_STATE_VERSION);
-        assert_eq!(
-            state.pending_resolution,
-            Some(PendingResolution::gaming(Resolution::new(2560, 1440)))
-        );
-        assert!(state.legacy_pending_resolution_target.is_none());
     }
 
     #[test]
@@ -5567,64 +5667,6 @@ mod tests {
     }
 
     #[test]
-    fn current_persisted_mode_ignores_external_taskbar_changes() {
-        let mut settings = Settings {
-            gaming_mode_active: false,
-            ..Settings::default()
-        };
-
-        migrate_settings(&mut settings, true);
-
-        assert!(!settings.gaming_mode_active);
-        assert!(settings.active_mode_features.is_none());
-    }
-
-    #[test]
-    fn application_behavior_has_safe_defaults() {
-        let settings = Settings::default();
-
-        assert!(!settings.startup_at_login);
-        assert!(!settings.startup_minimized);
-        assert_eq!(settings.window_transparency, 0);
-    }
-
-    #[test]
-    fn legacy_keep_selections_survive_and_automatic_cleanup_stays_off() {
-        let settings: Settings = ron::from_str(
-            r#"(settings_version:2,quit_keep:["C:/Discord.exe"],quit_force:"Discord")"#,
-        )
-        .unwrap();
-        assert_eq!(settings.quit_keep, ["C:/Discord.exe"]);
-        assert!(!settings.features.auto_freeze);
-        assert!(!settings.features.performance_power_on_ac);
-        assert!(!ron::to_string(&settings).unwrap().contains("quit_force"));
-    }
-
-    #[test]
-    fn driver_recovery_keeps_the_monitor_identity_and_previous_refresh() {
-        let mode = display::Mode {
-            resolution: Resolution::new(3440, 1440),
-            refresh: 100,
-        };
-        let settings = Settings {
-            driver_restore: Some(DriverRestore {
-                monitor_id: "target-display".to_owned(),
-                mode,
-            }),
-            pending_resolution: Some(PendingResolution::desktop(mode.resolution)),
-            ..Settings::default()
-        };
-        let serialized = ron::to_string(&DurableModeState::from_settings(&settings)).unwrap();
-        let state: DurableModeState = ron::from_str(&serialized).unwrap();
-        let mut restored = Settings::default();
-        state.apply_to_settings(&mut restored);
-        let recovery = restored.driver_restore.unwrap();
-        assert_eq!(recovery.monitor_id, "target-display");
-        assert_eq!(recovery.mode, mode);
-        assert_eq!(restored.pending_resolution, settings.pending_resolution);
-    }
-
-    #[test]
     fn transparency_slider_uses_the_full_available_width() {
         let context = egui::Context::default();
         configure_context(&context);
@@ -5670,6 +5712,47 @@ mod tests {
             tray_mode_menu_presentation(ModeVisualState::Restoring),
             ("Restoring…".to_owned(), false)
         );
+    }
+
+    #[test]
+    fn tray_tooltip_names_the_mode_and_the_restore_hotkey_only_when_held() {
+        assert_eq!(
+            tray_tooltip(ModeVisualState::Desktop, None),
+            "Borderless Gaming Desktop: Desktop Mode"
+        );
+        // Only held in Desktop Mode when the user opted in to starting with it.
+        assert_eq!(
+            tray_tooltip(ModeVisualState::Desktop, Some("Ctrl+Alt+G")),
+            "Borderless Gaming Desktop: Desktop Mode (Ctrl+Alt+G starts Gaming Mode)"
+        );
+        assert_eq!(
+            tray_tooltip(ModeVisualState::Gaming, Some("Ctrl+Alt+G")),
+            "Borderless Gaming Desktop: Gaming Mode (Ctrl+Alt+G restores the desktop)"
+        );
+        assert_eq!(
+            tray_tooltip(ModeVisualState::Gaming, None),
+            "Borderless Gaming Desktop: Gaming Mode"
+        );
+        assert!(
+            tray_tooltip(ModeVisualState::Restoring, Some("Ctrl+Alt+G"))
+                .ends_with("restoring Desktop Mode…")
+        );
+        // Windows cuts notification-area tooltips at 127 characters.
+        for state in [
+            ModeVisualState::Desktop,
+            ModeVisualState::EnterPressed,
+            ModeVisualState::Activating,
+            ModeVisualState::Gaming,
+            ModeVisualState::RestorePressed,
+            ModeVisualState::Restoring,
+        ] {
+            assert!(
+                tray_tooltip(state, Some("Ctrl+Alt+Shift+F12"))
+                    .encode_utf16()
+                    .count()
+                    < 128
+            );
+        }
     }
 
     #[test]
